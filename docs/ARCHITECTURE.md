@@ -73,20 +73,23 @@ already exited). The host revoke remains the authoritative process cleanup.
 
 - `available` — `ctx.tools.get` exists;
 - `get("neovim")` — returns `ToolHandle`;
-- `list()` — diagnostics.
+- `list()` — enumerate available host tools.
 
 Failure codes are mapped to bilingual notices. `get()` is never called in `activate`.
 
 The plugin appends:
 
 ```text
---cmd let g:morz_plugin='morz-neovim'
---cmd let g:morz_version='<manifest version>'
+--cmd let g:morz_plugin_name='morz.neovim'
+--cmd let g:morz_plugin_version='<manifest version>'
+--cmd let g:morz_version='<Morz host version>'
 ```
 
-The host baseline already adds `--cmd "let g:morz=1"` before user `init.lua`. Optional
-`extraArgs` is split without a shell. Add `--clean` there to skip `init.lua`/plugins;
-`vim.g.morz` is still set by the host baseline.
+The host baseline already adds `--cmd "let g:morz=1"` before user `init.lua`. The plugin
+reads the host version prefix from the host's `globalThis.__BUILD__` build string and
+falls back to an empty string when it is unavailable. Optional `extraArgs` is split
+without a shell. Add `--clean` there to skip `init.lua`/plugins; `vim.g.morz` is still set
+by the host baseline.
 
 ## 4. Msgpack-RPC
 
@@ -127,6 +130,8 @@ No npm dependency is required; the codec is in the single `main.js` file.
 - CM6 -> Neovim:
   - v1.17 hosts: the `ctx.active.onChange` change list is mapped to
     `nvim_buf_set_text` patches, applied in one `nvim_exec_lua` call per transaction;
+    the computed lines are verified against the actual host text and any mismatch falls
+    back to a full line diff;
   - older hosts: line-level diff, debounced 50 ms, `nvim_buf_set_lines`.
 - Neovim -> CM6: `nvim_buf_lines_event` -> `ctx.active.applyChanges(changes,
   { source: "remote" })`; direct `view.dispatch` is used for non-focused panes or when
@@ -137,9 +142,10 @@ No npm dependency is required; the codec is in the single `main.js` file.
   The initial attach event is treated as priming.
 - Cursor writes are skipped in replace mode: `nvim_win_set_cursor` calls Neovim's
   `u_sync()` and would split the replace session into multiple undo blocks.
-- Cursor write: `nvim_win_set_cursor`; cursor read: the autocmd bridge
-  (`CursorMoved` / `CursorMovedI`), with post-input polling only as a fallback when the
-  bridge cannot be installed.
+- Cursor write: `nvim_win_set_cursor`, piggybacked on the text-patch/full-sync Lua call when
+  the active document changes and debounced separately for pure cursor moves; cursor read:
+  the autocmd bridge (`CursorMoved` / `CursorMovedI`), with post-input polling only as a
+  fallback when the bridge cannot be installed.
 - Cursor events are skipped while a local text sync is in flight and when the known
   Neovim text length differs from the editor, so a stale row/column cannot move the caret.
 - Positions: Neovim byte columns <-> UTF-16 offsets, including CJK/emoji/CRLF.
@@ -149,14 +155,21 @@ No npm dependency is required; the codec is in the single `main.js` file.
 
 ### 5.1 Undo
 
-When `neovimOwnsInsertKeys` is on, normal and insert editing are Neovim-authoritative:
-insert keys are sent with `nvim_input`, Neovim records its own undo blocks, and buffer events
-are mirrored into CodeMirror. The CodeMirror history is a mirror and is not the undo source.
-Local text patches that still originate in the editor (IME composition, blacklisted keys)
-use `undojoin` in the same Lua call, so they merge into the active Neovim insert session.
-`<C-z>` and `<C-y>` are immutable whitelist entries: they never reach Morz undo/redo. The
-plugin also installs global `<Nop>` mappings for them after the RPC handshake, so they cannot
-suspend or scroll the embedded Neovim.
+Normal and insert editing are Neovim-authoritative: insert keys are sent with `nvim_input`,
+Neovim records its own undo blocks, and buffer events are mirrored into CodeMirror. The
+CodeMirror history is a mirror and is not the undo source. Local text patches that still
+originate in the editor (IME composition, full-diff fallbacks) call `undojoin` in the same
+Lua invocation
+only while Neovim is in insert mode and `undotree().synced == 0` (an undo block is already
+active in this insert session), so the whole insert session collapses into one Neovim undo
+block. Normal-mode local patches never call `undojoin`.
+Morz's current undo/redo command shortcuts (`edit.undo` / `edit.redo` from
+`ctx.commands.list({ includeHidden: true, includeDisabled: true })`, refreshed on focus and
+command changes, with `Mod-z` and `Mod-y`/`Mod-Shift-z` as fallback when `ctx.commands` is
+unavailable) are detected in both keydown paths and consumed before host shortcut handling,
+so Morz undo/redo never runs in source mode. The plugin also installs global `<Nop>` mappings
+for `<C-z>` and `<C-y>` after the RPC handshake, so they cannot suspend or scroll the embedded
+Neovim.
 
 ### 5.2 Insert lifecycle
 
@@ -166,6 +179,10 @@ suspend or scroll the embedded Neovim.
   and stops local text sync. On `compositionend` the provisional text is removed without
   entering the Morz/CM6 history and the final text is sent as `nvim_input`; Neovim's buffer
   event then writes the authoritative text back.
+- Composition listeners are scoped to the active source view: they require an active,
+  non-disposed client, `isSourceActive(ctx)`, and `view === ctx.editor.view()`. Live preview
+  and reading mode composition events are ignored, and `endIme()` / `finishIme()` re-check
+  source mode and the view before removing text or sending input.
 - Dot repeat is native for forwarded insert keys. `syncDotRepeatForInsert` remains only for
   local text patches (IME/blacklist); forwarded keys leave `dotOrigin` empty.
 - Keys pressed while `syncReady` is false are queued in `pendingKeys` and flushed after the
@@ -258,6 +275,15 @@ Prompt handling uses `ext_cmdline` only as an event source. `cmdline_show` with 
 Neovim with `nvim_input`; the answer is the one place typed text intentionally crosses the
 boundary. `cmdline_hide` closes the prompt palette.
 
+The event bridge installs `_G.morz_command(id)` and the `:Morz command [id]` user command.
+`:Morz command <id>` sends `morz_command`; `:Morz command` sends `morz_command_palette`,
+which runs the built-in `view.commandPalette` command through `ctx.commands.run(id)`.
+`onNotification` forwards every id to `ctx.commands.run(id)` only (the Morz application
+command registry; no Neovim Ex or shell command execution). Missing, hidden, or disabled
+commands notify and do not run. The plugin pushes the current `ctx.commands.list()` ids
+into `_G.morz_command_ids` at handshake and after `ctx.commands.onChange()` so the user
+command's completion function filters the live registry.
+
 With `ext_messages` enabled, `msg_show` is merged (`replace_last` / `append`),
 `msg_showcmd` feeds the status bar, and short messages become notices. `:messages` runs
 through the Neovim cmdline; `msg_history_show` prints to the WebView console. `chunkText`
@@ -277,8 +303,8 @@ the WebView console. `active.isReadOnly()` blocks saving read-only documents bef
   down the session; beyond that the normal session-error path runs.
 - Process exit / output limit remain fatal.
 - Internal logs (`record()`, `:messages`, stderr, rename/save events) are written only to
-  the WebView console as `[morz-neovim <ISO time>] kind: message`. The diagnostics panel
-  shows runtime state, not a log history.
+  the WebView console as `[morz.neovim <ISO time>] kind: message`. There is no diagnostics
+  panel or in-panel log history.
 
 ### 5.6 Cursor shape (guicursor)
 
@@ -342,7 +368,7 @@ the WebView console. `active.isReadOnly()` blocks saving read-only documents bef
   become match highlights.
 - Labels/ranges are drawn in a fixed, `pointer-events: none` layer using
   `view.coordsAtPos`, so they follow CodeMirror wrapping and scroll. The layer is
-  cleared on document switch, leaving source mode, or disabling the setting.
+  cleared on document switch, leaving source mode, or disposal.
 - The flash bridge is always on while source mode is active.
 - flash's char mode defaults `jump_labels = false`; labels normally come from the
   search or treesitter modes.
@@ -410,11 +436,12 @@ A single `ViewPlugin` is registered with `ctx.editor.registerExtension`:
      console, and show one notice per key;
   2. **whitelist** (`sendToNeovimKeys`) — consume and send with `nvim_input`;
   3. **host shortcut** — `ctx.ui.matchesShortcut(event)`; let Morz handle it;
-  4. **blacklist** (`keepInMorzKeys`) — insert mode hands the key to Morz/CodeMirror (and
-     then the WebView default); normal, visual, replace and command-line modes consume it when
-     the host does not own it;
-  5. **insert forwarding** — when `neovimOwnsInsertKeys` is on, every remaining insert-mode
-     key is sent with `nvim_input`; `Esc` / `Ctrl-[` / `Ctrl-C` go through the leave-insert path;
+  4. **blacklist** (`keepInMorzKeys`) — pass the shortcut through to Morz/host handling in
+     every mode; it is never sent to Neovim. Blacklist entries must be shortcuts
+     (Ctrl/Alt/Meta, `F1`–`F24`, or Shift plus a special key); plain keys such as `x` are
+     ignored during parsing;
+  5. **insert forwarding** — every remaining insert-mode key is sent with `nvim_input`;
+     `Esc` / `Ctrl-[` / `Ctrl-C` go through the leave-insert path;
   6. **normal/visual** — send with `nvim_input`; `:` still opens the command palette when
      available.
 - the window-capture listener checks conflict and whitelist first so those keys are consumed
@@ -432,18 +459,25 @@ n:<C-s>
 - no prefix means all modes; supported prefixes are `n`, `i`, `v`, `V`, `s`, `o`, `R`;
 - multi-key sequences, `<Leader>`, `<Plug>`, `<SID>` and `<expr>` are rejected;
 - `<lt>`, `<Space>`, `<Bar>`, `<Bslash>` are the escaped literals;
-- built-in immutable whitelist defaults: `<C-z>`, `<C-y>`; blacklist default: `<A-f4>`;
+- blacklist default: `<A-f4>`; no built-in whitelist defaults; Morz undo/redo command
+  shortcuts are resolved dynamically and consumed in source mode; blacklist entries accept
+  only shortcuts and ignore plain keys such as `x`;
 - a key in both lists for overlapping modes is disabled. The same applies to a user entry
   conflicting with a built-in default;
 - entries are stored as normalized `Ctrl/Shift/Alt/Meta + key` descriptors, not strings.
 
-`matchesShortcut` is queried after conflict/whitelist and before blacklist/insert forwarding.
+`matchesShortcut` is queried after conflict/whitelist/undo-redo shielding and before
+blacklist/insert forwarding. Blacklisted shortcuts are passed through to Morz instead of
+being swallowed or sent to Neovim.
 The plugin's own recorded hotkeys are not counted by the host, so the whitelist still wins.
 The plugin keeps no hardcoded host-shortcut list.
 
-IME composition is handled with a provisional range:
+IME composition is handled with a provisional range, only for the active source-mode view:
 
-- `compositionstart` records the selection, sets `composing`, and stops local text sync;
+- `compositionstart` records the selection, sets `composing`, and stops local text sync only
+  when the plugin is active, the view is the source-mode editor, and no composition is running;
+- in live preview and reading mode the composition listeners ignore the event, leaving native
+  IME composition untouched;
 - CodeMirror renders the composition locally;
 - `compositionend` waits one tick, removes the provisional text without adding it to the
   Morz/CM6 history, and sends the final text through the write queue as `nvim_input`;
@@ -527,26 +561,33 @@ CSS is still scoped to `.md-source`, excludes reading mode, and only changes `.c
 It is active only while a Neovim session exists. Settings changes take effect immediately
 because the mode/root classes are recomputed.
 
-## 8. Diagnostics
-
-The panel shows:
-
-- tool runtime availability;
-- tool version/source (`system` / `bundled`);
-- Neovim version from `nvim_get_api_info`;
-- session/mode/source state;
-- `vim.g.morz` value;
-- last error / last stderr line;
-- runtime contract checklist.
+## 8. Status bar and commands
 
 The status bar shows `Neovim: <MODE>` when connected, or idle/starting/error/tools-required.
-Clicking it opens the diagnostics panel.
+It is display-only.
 
 Commands:
 
 - `start` — start/attach and persist `enabled = true`.
 - `stop` — stop/disconnect and persist `enabled = false`.
 - `reload` — stop then start a fresh session and persist `enabled = true`.
+- `tools` — open the `tools` right-side panel.
+
+### 8.1 Neovim tools panel
+
+`ctx.ui.panel({ id: "tools", ... })` renders a responsive panel styled with Morz `--ui-*`
+variables and scoped `.morz-neovim-tools*` classes.
+
+- **Mapping generator**: switches between key mapping (normal-mode `vim.keymap.set`)
+  and new command (`nvim_create_user_command` with automatic first-letter capitalisation).
+  Both modes select a command from `ctx.commands.list()`, preview the generated Lua, and copy
+  it with `ctx.ui.copy()`. Command options refresh on `ctx.commands.onChange()`.
+- **Shortcut list editor**: shows whitelist (`sendToNeovimKeys`) and blacklist
+  (`keepInMorzKeys`) entries from current settings. Recording captures the next keydown,
+  converts it with `descriptorFromEvent` / `descriptorNotation`, and saves the updated list
+  through `ctx.settings.set()`. Rows with syntax errors or non-shortcut keys such as plain
+  `w` are marked invalid and rendered in red; rows can be deleted individually or all invalid
+  rows removed at once. Panel refreshes when settings change.
 
 ## 9. Failure handling
 

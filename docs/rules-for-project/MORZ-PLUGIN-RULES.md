@@ -3,7 +3,7 @@
 ## Scope
 
 - This document defines the implementation and host-contract rules specific to the
-  `morz-neovim` Morz plugin: `main.js` runtime behavior, `manifest.json`, Morz SDK usage,
+  `morz.neovim` Morz plugin: `main.js` runtime behavior, `manifest.json`, Morz SDK usage,
   `ctx.tools`, Neovim protocol and editor integration, source-mode isolation, fonts,
   permissions and release metadata.
 - It does not define repository layout, documentation rules, development verification or
@@ -11,7 +11,7 @@
 
 ## 1. Plugin boundary
 
-- This repository ships exactly one Morz plugin: `morz-neovim`.
+- This repository ships exactly one Morz plugin: `morz.neovim`.
 - It drives a **real Neovim** through `ctx.tools`. It must not implement a fake Vim engine or
   a partial Lua interpreter.
 - It must not ship a Neovim binary, install script, or Vimscript runtime. The host owns tool
@@ -72,14 +72,23 @@
   `ctx.ui.matchesShortcut(event)`. Do not hardcode a host shortcut list.
 - The `sendToNeovimKeys` and `keepInMorzKeys` settings use Neovim notation with optional
   mode prefixes (`n:`, `i:`, `v:`, `V:`, `s:`, `o:`, `R:`), one key per line.
-  Normalize entries to modifier + key descriptors. Immutable defaults are
-  whitelist `<C-z>`/`<C-y>` and blacklist `<A-f4>`; conflicts disable the key and report.
+  Normalize entries to modifier + key descriptors. The immutable default is blacklist
+  `<A-f4>`; conflicts disable the key and report. Morz undo/redo command shortcuts
+  (`edit.undo` / `edit.redo` from `ctx.commands.list()` with `Mod-z` and `Mod-y` /
+  `Mod-Shift-z` fallback) are consumed in source mode instead of being added to the
+  whitelist. Blacklist entries keep only shortcuts (Ctrl/Alt/Meta, `F1`–`F24`, or Shift
+  plus a special key) and ignore plain keys such as `x`; matching shortcuts pass through to
+  Morz and never go to Neovim.
 - Normal/visual/cmdline keys go to `nvim_input`.
-- Insert mode: when `neovimOwnsInsertKeys` is on, forward keys with `nvim_input` and mirror
-  buffer events; `Esc`, `Ctrl-[`, `Ctrl-c` go through the leave-insert queue. IME uses a
-  provisional range and sends the final text as input. Blacklisted insert keys stay local and
-  may fall through to the WebView default; unowned blacklisted non-insert keys are swallowed.
-  When `neovimOwnsInsertKeys` is off, CodeMirror handles typing and sends batched changes.
+- Users may map Morz application commands in `init.lua`; route them through
+  `ctx.commands.run(id)` from the `morz_command` notification / `:Morz command [id]`
+  bridge only. `:Morz command` without an id opens the Morz command search palette
+  (`view.commandPalette`); command ids are completed from the live `ctx.commands` registry.
+  Never execute arbitrary Neovim Ex or shell commands from that bridge.
+- Insert mode: always forward keys with `nvim_input` and mirror buffer events; `Esc`,
+  `Ctrl-[`, `Ctrl-c` go through the leave-insert queue. IME uses a provisional range and
+  sends the final text as input. Blacklisted shortcuts pass through to Morz instead of
+  being swallowed or sent to Neovim.
 - Synchronize buffer, cursor, selection, and mode both ways. Use origin/suppression flags to
   prevent echo loops.
 - Convert Neovim byte columns to UTF-16 CodeMirror offsets and back. Test CJK, emoji,
@@ -87,8 +96,14 @@
 - Use `ctx.editor.onViewChange(cb)` when available; otherwise `focusin` capture with cleanup.
 - Keep per-path buffers in memory; on tab/split switch, set the current Neovim buffer and
   restore cursor.
-- Undo strategy must be explicit. When Neovim owns insert keys, Neovim is the undo source and
-  the CodeMirror history is a mirror. Do not silently mix two unrelated histories.
+- Undo strategy must be explicit. Neovim is the insert undo source and the CodeMirror history
+  is a mirror. Do not silently mix two unrelated histories.
+- The Neovim tools panel uses `ctx.ui.panel({ id: "tools" })`, scoped responsive CSS and
+  Morz theme variables. The mapping generator emits `init.lua` snippets that invoke Morz
+  commands through `:Morz command <id>` / `morz_command(id)`. The shortcut editor writes
+  `sendToNeovimKeys` / `keepInMorzKeys` via `ctx.settings.set()`, records key combinations
+  as Neovim notation, marks invalid/unsupported shortcuts red, and supports per-item and
+  bulk invalid removal.
 - `deactivate` must dispose RPC and kill/end the process.
 
 ## 6. Source-mode isolation
@@ -109,9 +124,9 @@
 ## 8. `vim.g.morz`
 
 - The host baseline runs `nvim -N --embed --cmd "let g:morz=1"` before user `init.lua`.
-- The plugin appends `g:morz_plugin` and `g:morz_version` via `spawn` args.
+- The plugin appends `g:morz_plugin_name`, `g:morz_plugin_version`, and `g:morz_version`
+  (Morz host version) via `spawn` args.
 - Do not rely on `nvim_set_var("morz", 1)` after startup; user config may already have run.
-- The diagnostics panel reads `nvim_get_var("morz")` for display.
 
 ## 9. Permissions
 
