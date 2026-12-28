@@ -248,13 +248,6 @@ npm run check  # layout + syntax + required docs/manifest checks + tests
 Tests cover msgpack round-trips, RPC framing, UTF-16/byte position conversion, line diffing,
 key notation, manifest/permissions, the repository layout, and a fake `ctx.tools` process.
 
-Repository rules:
-
-- [`AGENTS.md`](AGENTS.md)
-- [`docs/rules-for-agent/MORZ-PLUGIN-RULES.md`](docs/rules-for-agent/MORZ-PLUGIN-RULES.md)
-- [`docs/rules-for-agent/GIT-WORKFLOW.md`](docs/rules-for-agent/GIT-WORKFLOW.md)
-- [`docs/rules-for-agent/CHANGELOG-VERSIONING.md`](docs/rules-for-agent/CHANGELOG-VERSIONING.md)
-
 ## Documentation
 
 Start at [`docs/README.md`](docs/README.md) — the documentation index.
@@ -264,7 +257,6 @@ Start at [`docs/README.md`](docs/README.md) — the documentation index.
   `ctx.tools`.
 - [Plugin development](https://morz.app/docs/plugin-development) — official guide.
 - [Publishing](https://morz.app/docs/publishing) — market listing and release flow.
-- [`docs/rules-for-agent/`](docs/rules-for-agent/) — repository process rules.
 
 ## Limitations
 

@@ -14,9 +14,6 @@ const requiredDocs = [
   "LICENSE",
   "docs/README.md",
   "docs/ARCHITECTURE.md",
-  "docs/rules-for-agent/GIT-WORKFLOW.md",
-  "docs/rules-for-agent/CHANGELOG-VERSIONING.md",
-  "docs/rules-for-agent/MORZ-PLUGIN-RULES.md",
 ];
 
 const missing = requiredDocs.filter((file) => !fs.existsSync(path.join(root, file)));
@@ -24,10 +21,31 @@ assert.deepEqual(missing, [], `Missing required files: ${missing.join(", ")}`);
 
 execFileSync(process.execPath, ["--check", path.join(root, "main.js")], { stdio: "pipe" });
 
-const agents = fs.readFileSync(path.join(root, "AGENTS.md"), "utf8");
-for (const file of requiredDocs.filter((file) => file.startsWith("docs/rules-for-agent/"))) {
-  assert.ok(agents.includes(file), `AGENTS.md must reference ${file}`);
+function walkMarkdown(dir) {
+  if (!fs.existsSync(dir)) return [];
+  const files = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) files.push(...walkMarkdown(full));
+    else if (entry.isFile() && entry.name.endsWith(".md")) files.push(full);
+  }
+  return files;
 }
+
+const agents = fs.readFileSync(path.join(root, "AGENTS.md"), "utf8");
+const ruleDirs = ["docs/rules-for-agent", "docs/rules-for-project"];
+const unreferenced = [];
+for (const dir of ruleDirs) {
+  for (const file of walkMarkdown(path.join(root, dir))) {
+    const rel = path.relative(root, file).split(path.sep).join("/");
+    if (!agents.includes(rel)) unreferenced.push(rel);
+  }
+}
+assert.deepEqual(
+  unreferenced,
+  [],
+  `AGENTS.md must reference every rule document: ${unreferenced.join(", ")}`,
+);
 assert.ok(agents.includes("docs/README.md"), "AGENTS.md must reference the documentation index");
 assert.ok(agents.includes("docs/ARCHITECTURE.md"), "AGENTS.md must reference the architecture");
 assert.ok(agents.includes("https://morz.app/docs/plugin-sdk"), "AGENTS.md must link the official SDK docs");
@@ -39,7 +57,11 @@ for (const needle of ["ctx.tools", "tool.spawn", "msgpack", "vim.g.morz", "onVie
 }
 
 const docsIndex = fs.readFileSync(path.join(root, "docs/README.md"), "utf8");
-for (const file of requiredDocs.filter((name) => name.startsWith("docs/") && !name.startsWith("docs/rules-for-agent/"))) {
+for (const file of requiredDocs.filter(
+  (name) =>
+    name.startsWith("docs/") &&
+    !ruleDirs.some((dir) => name.startsWith(`${dir}/`)),
+)) {
   assert.ok(docsIndex.includes(path.basename(file)), `docs/README.md must index ${file}`);
 }
 

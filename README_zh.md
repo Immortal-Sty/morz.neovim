@@ -225,13 +225,6 @@ npm run check  # 布局 + 语法 + 必需文档/manifest 检查 + 测试
 测试覆盖 msgpack 往返、RPC 分帧、UTF-16/字节位置转换、行差异、按键记法、manifest/权限、
 仓库布局，以及一个假的 `ctx.tools` 进程。
 
-仓库规则：
-
-- [`AGENTS.md`](AGENTS.md)
-- [`docs/rules-for-agent/MORZ-PLUGIN-RULES.md`](docs/rules-for-agent/MORZ-PLUGIN-RULES.md)
-- [`docs/rules-for-agent/GIT-WORKFLOW.md`](docs/rules-for-agent/GIT-WORKFLOW.md)
-- [`docs/rules-for-agent/CHANGELOG-VERSIONING.md`](docs/rules-for-agent/CHANGELOG-VERSIONING.md)
-
 ## 文档
 
 从 [`docs/README.md`](docs/README.md) 开始——它是文档索引。
@@ -240,7 +233,6 @@ npm run check  # 布局 + 语法 + 必需文档/manifest 检查 + 测试
 - [Plugin SDK](https://morz.app/docs/plugin-sdk) — 官方 API 参考，包括 `ctx.tools`。
 - [Plugin development](https://morz.app/docs/plugin-development) — 官方开发指南。
 - [Publishing](https://morz.app/docs/publishing) — 市场收录与发布流程。
-- [`docs/rules-for-agent/`](docs/rules-for-agent/) — 仓库流程规则。
 
 ## 限制
 

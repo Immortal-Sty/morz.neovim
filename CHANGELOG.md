@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **lifecycle**: close RPC and start one non-blocking `kill()` on dispose instead of sending
   `qa!` and awaiting `end()`. The host still revokes the tool process, so disabling while
   Neovim runs can wait about a second.
+- **docs**: split rule documents into generic `docs/rules-for-agent/` and project-specific
+  `docs/rules-for-project/` folders, make each folder's `README.md` its lead rule document,
+  make `AGENTS.md` the sole rule index, replace the PowerShell commit script with a portable
+  `git-commit.sh` that takes `--type`, `--description`, `--scope`, `--breaking` and
+  `--amend`, and require release tags to omit the `v` prefix.
 
 ## [0.3.2] - 2026-12-13
 

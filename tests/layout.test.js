@@ -26,7 +26,7 @@ const ROOT_FILES = new Set([
 const ROOT_DIRS = new Set(["docs", "tests", "temp"]);
 
 const DOCS_FILES = new Set(["README.md", "ARCHITECTURE.md"]);
-const DOCS_DIRS = new Set(["rules-for-agent"]);
+const DOCS_DIRS = new Set(["rules-for-agent", "rules-for-project"]);
 
 const UPPER_KEBAB = /^[A-Z0-9]+(?:-[A-Z0-9]+)*\.md$/;
 
@@ -70,7 +70,7 @@ test("src/, lib/, vendor/, scripts/ and build output are not allowed", () => {
   }
 });
 
-test("docs/ contains only the index, architecture and process rules", () => {
+test("docs/ contains only the index, architecture and rule directories", () => {
   const unexpected = [];
   for (const entry of list(path.join(root, "docs"))) {
     if (entry.isDirectory()) {
@@ -114,6 +114,7 @@ test("every docs/ document is indexed in docs/README.md", () => {
     const rel = relative(file);
     if (rel === "docs/README.md") continue;
     if (rel.startsWith("docs/rules-for-agent/")) continue;
+    if (rel.startsWith("docs/rules-for-project/")) continue;
     const fromIndex = path.posix.relative("docs", rel);
     if (!targets.has(fromIndex)) orphans.push(rel);
   }
