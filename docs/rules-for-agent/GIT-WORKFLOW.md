@@ -180,6 +180,17 @@ produced by the script; the script itself constructs that text.
   commits; pure formatting changes go into their own `style` commit instead of being mixed
   with logic.
 
+### Pre-commit split review
+
+Before every commit, perform the following review loop:
+
+1. Evaluate whether the pending change can be split further and whether a further split is
+   necessary.
+2. Decide from that evaluation whether the change should be split further.
+3. If no further split is needed, commit the change directly.
+4. If a further split is needed, split the change into commits first, then return to step 1
+   for each resulting change and repeat until no further split is needed.
+
 ## Prohibitions
 
 - Committing to `master` directly (including docs, formatting and dependency bumps).
