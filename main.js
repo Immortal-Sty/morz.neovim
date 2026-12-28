@@ -48,6 +48,13 @@ const CURSOR_SETTINGS = {
   cmdline: "cursorCmdline",
 };
 
+function morzHostVersion() {
+  const build = typeof globalThis !== "undefined" ? globalThis.__BUILD__ : undefined;
+  if (typeof build !== "string") return "";
+  const version = build.trim().split(/\s+/)[0] || "";
+  return version.replace(/^v/i, "");
+}
+
 const CURSOR_STYLES = [
   "block",
   "block-outline",
@@ -2311,11 +2318,16 @@ class NeovimClient {
   }
 
   static async start(ctx, tool, settings, onState) {
+    const pluginName = PLUGIN_ID.replace(/'/g, "''");
+    const pluginVersion = String(ctx.manifest?.version || "0.1.0").replace(/'/g, "''");
+    const hostVersion = morzHostVersion().replace(/'/g, "''");
     const args = [
       "--cmd",
-      `let g:morz_plugin='${PLUGIN_ID.replace(/'/g, "''")}'`,
+      `let g:morz_plugin_name='${pluginName}'`,
       "--cmd",
-      `let g:morz_version='${String(ctx.manifest?.version || "0.1.0").replace(/'/g, "''")}'`,
+      `let g:morz_plugin_version='${pluginVersion}'`,
+      "--cmd",
+      `let g:morz_version='${hostVersion}'`,
     ];
     args.push(...splitArgs(settings.extraArgs));
     const proc = tool.spawn(args);
