@@ -873,7 +873,6 @@ function eventSignature(event) {
   return shortcutSignature(shortcutEntryFromEvent(event));
 }
 
-const DEFAULT_WHITELIST_LINES = ["<C-z>", "<C-y>"];
 const DEFAULT_BLACKLIST_LINES = ["<A-f4>"];
 const MODE_TOKENS = new Set(["n", "i", "v", "V", "s", "o", "R"]);
 const MODE_PREFIX_RE = /^([A-Za-z](?:\s*,\s*[A-Za-z])*)\s*:\s*(.*)$/;
@@ -1033,6 +1032,120 @@ function descriptorFromEvent(event) {
   return descriptor;
 }
 
+function isMacPlatform() {
+  try {
+    if (typeof navigator === "undefined") return false;
+    const platform =
+      (navigator.userAgentData && navigator.userAgentData.platform) ||
+      navigator.platform ||
+      navigator.userAgent ||
+      "";
+    return /mac|iphone|ipad|ipod/i.test(String(platform));
+  } catch {
+    return false;
+  }
+}
+
+function normalizeHostShortcutKey(key) {
+  const raw = String(key || "");
+  if (!raw) return "";
+  if ([...raw].length === 1) return raw.toLowerCase();
+  const lower = raw.toLowerCase();
+  const aliases = {
+    space: " ",
+    spacebar: " ",
+    esc: "escape",
+    return: "enter",
+    del: "delete",
+    ins: "insert",
+    up: "arrowup",
+    down: "arrowdown",
+    left: "arrowleft",
+    right: "arrowright",
+    pgup: "pageup",
+    pgdn: "pagedown",
+  };
+  return aliases[lower] || lower;
+}
+
+function hostShortcutId(descriptor) {
+  return [
+    descriptor.ctrl ? 1 : 0,
+    descriptor.shift ? 1 : 0,
+    descriptor.alt ? 1 : 0,
+    descriptor.meta ? 1 : 0,
+    normalizeHostShortcutKey(descriptor.key),
+  ].join("\u0000");
+}
+
+function parseHostShortcut(text, isMac) {
+  const raw = String(text || "").trim();
+  if (!raw) return "";
+  let rest = raw;
+  const mods = { ctrl: false, shift: false, alt: false, meta: false };
+  while (true) {
+    const index = rest.indexOf("-");
+    if (index <= 0) break;
+    const token = rest.slice(0, index).trim().toLowerCase();
+    if (token === "mod") {
+      if (isMac) mods.meta = true;
+      else mods.ctrl = true;
+    } else if (token === "ctrl" || token === "control") {
+      mods.ctrl = true;
+    } else if (token === "shift") {
+      mods.shift = true;
+    } else if (token === "alt" || token === "option") {
+      mods.alt = true;
+    } else if (
+      token === "meta" ||
+      token === "cmd" ||
+      token === "command" ||
+      token === "super"
+    ) {
+      mods.meta = true;
+    } else {
+      break;
+    }
+    rest = rest.slice(index + 1);
+  }
+  const key = normalizeHostShortcutKey(rest);
+  if (!key) return "";
+  return hostShortcutId({ ...mods, key });
+}
+
+function hostShortcutIdFromEvent(event) {
+  const descriptor = descriptorFromEvent(event);
+  if (!descriptor) return "";
+  return hostShortcutId(descriptor);
+}
+
+const HOST_UNDO_REDO_COMMAND_IDS = new Set(["edit.undo", "edit.redo"]);
+
+function hostUndoRedoShortcutsFromCommands(commands, isMac) {
+  if (!Array.isArray(commands)) return null;
+  const shortcuts = new Set();
+  let found = false;
+  for (const command of commands) {
+    if (!command || !HOST_UNDO_REDO_COMMAND_IDS.has(command.id)) continue;
+    found = true;
+    for (const shortcut of command.shortcuts || []) {
+      const id = parseHostShortcut(shortcut, isMac);
+      if (id) shortcuts.add(id);
+    }
+  }
+  return found ? shortcuts : null;
+}
+
+function defaultHostUndoRedoShortcuts(isMac) {
+  const lines = isMac ? ["Mod-z", "Mod-Shift-z"] : ["Mod-z", "Mod-y"];
+  const shortcuts = new Set();
+  for (const line of lines) {
+    const id = parseHostShortcut(line, isMac);
+    if (id) shortcuts.add(id);
+  }
+  return shortcuts;
+}
+
 function descriptorFromEntry(entry) {
   return descriptorFromEvent({
     key: entry.key,
@@ -1041,6 +1154,16 @@ function descriptorFromEntry(entry) {
     altKey: !!entry.altKey,
     metaKey: !!entry.metaKey,
   });
+}
+
+// The blacklist only keeps shortcuts that belong to Morz; plain typing keys
+// such as "x" are not shortcuts and are ignored.
+function isShortcutDescriptor(descriptor) {
+  if (!descriptor) return false;
+  if (descriptor.ctrl || descriptor.alt || descriptor.meta) return true;
+  const key = String(descriptor.key || "");
+  if (/^F(?:[1-9]|1[0-9]|2[0-4])$/i.test(key)) return true;
+  return !!descriptor.shift && [...key].length > 1;
 }
 
 function parseKeyText(value) {
@@ -1228,20 +1351,23 @@ function modeMatches(modes, rawMode, coarseMode) {
 function parseKeyList(value, defaults, source) {
   const entries = [];
   const errors = [];
+  const allowed = (entry) =>
+    source !== "blacklist" || isShortcutDescriptor(entry.descriptor);
   const addLegacy = (item) => {
     const descriptor = descriptorFromEntry(item || {});
     if (!descriptor) {
       errors.push(`invalid legacy shortcut entry: ${JSON.stringify(item)}`);
       return;
     }
-    entries.push({
+    const entry = {
       modes: null,
       descriptor,
       id: descriptorId(descriptor),
       notation: descriptorNotation(descriptor),
       line: 0,
       source,
-    });
+    };
+    if (allowed(entry)) entries.push(entry);
   };
   if (Array.isArray(value)) {
     for (const item of value) addLegacy(item);
@@ -1256,7 +1382,7 @@ function parseKeyList(value, defaults, source) {
         const parsed = parseKeyLine(line, index + 1, source);
         if (!parsed) return;
         if (parsed.error) errors.push(parsed.error);
-        else entries.push(parsed.entry);
+        else if (allowed(parsed.entry)) entries.push(parsed.entry);
       });
     }
   }
@@ -1264,7 +1390,9 @@ function parseKeyList(value, defaults, source) {
     const parsed = parseKeyLine(line, "default", "default");
     if (!parsed) continue;
     if (parsed.error) errors.push(parsed.error);
-    else entries.push(parsed.entry);
+    else if (source !== "blacklist" || isShortcutDescriptor(parsed.entry.descriptor)) {
+      entries.push(parsed.entry);
+    }
   }
   const seen = new Set();
   const unique = [];
@@ -1278,7 +1406,7 @@ function parseKeyList(value, defaults, source) {
 }
 
 function buildShortcutConfig(state) {
-  const white = parseKeyList(state.settings.sendToNeovimKeys, DEFAULT_WHITELIST_LINES, "whitelist");
+  const white = parseKeyList(state.settings.sendToNeovimKeys, [], "whitelist");
   const black = parseKeyList(state.settings.keepInMorzKeys, DEFAULT_BLACKLIST_LINES, "blacklist");
   const errors = [...white.errors, ...black.errors];
   const whitelistById = new Map();
@@ -1444,6 +1572,10 @@ let windowFocused =
   typeof document === "undefined" || typeof document.hasFocus !== "function"
     ? true
     : document.hasFocus();
+
+// Keydown events already checked by the window-capture shortcut layer, so the
+// contentDOM layer does not parse descriptors and test the lists twice.
+const globalCheckedKeyEvents = new WeakSet();
 
 // The overlay caret only blinks while its editor owns focus. It stays solid when
 // the user moves to another pane, a settings dialog, or another window, which is
@@ -2358,7 +2490,10 @@ class NeovimClient {
     this.flashView = null;
     this.flashTick = 0;
     this.flashRepositionQueued = false;
+    this.flashActiveUntil = 0;
     this.visualCaret = null;
+    this.caretTextStyleCache = new WeakMap();
+    this.hostUndoRedoCache = null;
     this.redrawCount = 0;
     this.modeInfoSets = 0;
     this.multiView =
@@ -3315,34 +3450,41 @@ class NeovimClient {
 
   handleKeydown(view, event) {
     if (!this.active || this.disposed) return false;
-    if (activeState?.recording) return false;
     if (view !== this.ctx.editor.view()) return false;
     if (!isSourceActive(this.ctx)) return false;
     if (!editorHasFocus(view)) return false;
     if (this.composing || view.composing || event.isComposing || event.defaultPrevented) return false;
     if (MODIFIER_KEYS.has(event.key)) return false;
-    if (this.suspended) return !this.hostOwnsShortcut(event);
-
-    if (isConflictingShortcut(activeState, event, this.rawMode, this.mode)) {
-      this.notifyShortcutConflict(event);
-      return true;
+    const globallyChecked = !!event && globalCheckedKeyEvents.has(event);
+    if (this.suspended) {
+      if (!globallyChecked && this.isHostUndoRedoShortcut(event)) return true;
+      if (isBlacklistedShortcut(activeState, event, this.rawMode, this.mode)) return false;
+      return !this.hostOwnsShortcut(event);
     }
 
-    if (isWhitelistedShortcut(activeState, event, this.rawMode, this.mode)) {
-      const key = nvimKey(event);
-      if (!key) return false;
-      if (this.cmdlineArmed) this.cmdlineBuffer = null;
-      this.sendKey(key);
-      return true;
+    if (!globallyChecked) {
+      if (isConflictingShortcut(activeState, event, this.rawMode, this.mode)) {
+        this.notifyShortcutConflict(event);
+        return true;
+      }
+
+      if (isWhitelistedShortcut(activeState, event, this.rawMode, this.mode)) {
+        const key = nvimKey(event);
+        if (!key) return false;
+        if (this.cmdlineArmed) this.cmdlineBuffer = null;
+        this.sendKey(key);
+        return true;
+      }
+
+      if (this.isHostUndoRedoShortcut(event)) return true;
     }
 
     if (this.hostOwnsShortcut(event)) return false;
 
     if (isBlacklistedShortcut(activeState, event, this.rawMode, this.mode)) {
-      // Insert mode lets Morz/CodeMirror/WebView handle the key; elsewhere a
-      // blacklisted key must be swallowed to keep normal/visual input from
-      // entering the document.
-      return this.mode !== "insert";
+      // Kept in Morz: let the shortcut propagate to Morz/host handling instead
+      // of sending it to Neovim or swallowing it here.
+      return false;
     }
 
     if (!this.useCmdlinePalette() && this.cmdlineArmed) {
@@ -3484,8 +3626,38 @@ class NeovimClient {
     return this.ctx.ui.matchesShortcut(event) === true;
   }
 
+  hostUndoRedoShortcutSet() {
+    if (this.hostUndoRedoCache) return this.hostUndoRedoCache;
+    const mac = isMacPlatform();
+    let shortcuts = null;
+    try {
+      const api = this.ctx.commands;
+      if (api && typeof api.list === "function") {
+        shortcuts = hostUndoRedoShortcutsFromCommands(
+          api.list({ includeHidden: true, includeDisabled: true }),
+          mac,
+        );
+      }
+    } catch {
+      shortcuts = null;
+    }
+    if (shortcuts === null) shortcuts = defaultHostUndoRedoShortcuts(mac);
+    this.hostUndoRedoCache = shortcuts;
+    return shortcuts;
+  }
+
+  refreshHostUndoRedoShortcuts() {
+    this.hostUndoRedoCache = null;
+  }
+
+  isHostUndoRedoShortcut(event) {
+    const id = hostShortcutIdFromEvent(event);
+    if (!id) return false;
+    return this.hostUndoRedoShortcutSet().has(id);
+  }
+
   useCmdlinePalette() {
-    return this.hasQuickPick && this.settings.cmdlinePalette !== false;
+    return this.hasQuickPick;
   }
 
   openCmdlinePalette(initialQuery = "", keepRange = false, neovimText = initialQuery) {
@@ -6624,6 +6796,7 @@ function watchViewChanges(ctx) {
     const onFocus = () => {
       scheduleSync(ctx);
       activeState?.client?.refreshCaretBlink();
+      activeState?.client?.refreshHostUndoRedoShortcuts?.();
     };
     // focusout runs before activeElement settles on the next target; defer so
     // the class reflects the final focus owner instead of the editor.
@@ -6642,6 +6815,7 @@ function watchViewChanges(ctx) {
     const onWindowFocus = (event) => {
       windowFocused = event.type === "focus";
       activeState?.client?.refreshCaretBlink();
+      activeState?.client?.refreshHostUndoRedoShortcuts?.();
     };
     window.addEventListener("focus", onWindowFocus);
     window.addEventListener("blur", onWindowFocus);
@@ -7004,13 +7178,18 @@ async function activate(ctx) {
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     const onGlobalKey = (event) => {
       const state = activeState;
-      if (!state || state.recording || !state.client) return;
+      if (!state || !state.client) return;
       if (!state.settings.enabled) return;
       if (!isSourceActive(ctx)) return;
       if (event.isComposing || event.defaultPrevented) return;
       if (state.client.composing) return;
       const view = ctx.editor.view();
       if (!view || view.composing || !editorHasFocus(view)) return;
+      try {
+        globalCheckedKeyEvents.add(event);
+      } catch {
+        // Synthetic or frozen event objects may reject WeakSet keys.
+      }
       const raw = state.client.rawMode;
       const mode = state.client.mode;
       if (isConflictingShortcut(state, event, raw, mode)) {
@@ -7019,7 +7198,13 @@ async function activate(ctx) {
         state.client.notifyShortcutConflict(event);
         return;
       }
-      if (!isWhitelistedShortcut(state, event, raw, mode)) return;
+      if (!isWhitelistedShortcut(state, event, raw, mode)) {
+        if (state.client.isHostUndoRedoShortcut(event)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
       const key = nvimKey(event);
       if (!key) return;
       event.preventDefault();
@@ -7234,6 +7419,7 @@ module.exports = {
     eventSignature,
     parseShortcutConfig,
     parseKeyList,
+    isShortcutDescriptor,
     buildShortcutConfig,
     descriptorFromEvent,
     descriptorNotation,
