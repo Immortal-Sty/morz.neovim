@@ -18,17 +18,13 @@ const DEFAULTS = {
   enabled: true,
   sendToNeovimKeys: "",
   keepInMorzKeys: "",
-  neovimOwnsInsertKeys: true,
   rpcQueueTimeout: 10000,
   extraArgs: "",
   forceCodeFont: true,
   showStatus: true,
   followGuicursor: true,
-  relativeLineNumbers: true,
-  flashLabels: true,
-  cmdlinePalette: true,
-  cmdlineCompletion: true,
-  showNeovimMessages: true,
+  relativeLineNumbers: false,
+  showNeovimMessages: false,
   cursorNormal: "block",
   cursorInsert: "bar",
   cursorVisual: "block",
@@ -36,8 +32,6 @@ const DEFAULTS = {
   cursorReplace: "underline",
   cursorCmdline: "bar",
 };
-
-const FORCED_SETTINGS = ["flashLabels", "cmdlinePalette", "cmdlineCompletion"];
 
 const CURSOR_SETTINGS = {
   normal: "cursorNormal",
@@ -1480,12 +1474,6 @@ function normalizeShortcutText(value) {
 
 function normalizeSettingsValues(settings) {
   const patch = {};
-  for (const key of FORCED_SETTINGS) {
-    if (settings[key] !== true) {
-      settings[key] = true;
-      patch[key] = true;
-    }
-  }
   for (const key of ["sendToNeovimKeys", "keepInMorzKeys"]) {
     const next = normalizeShortcutText(settings[key]);
     if (next !== settings[key]) {
@@ -2750,7 +2738,7 @@ class NeovimClient {
   }
 
   startFlashPolling() {
-    if (!this.settings.flashLabels || this.flashTimer != null || this.disposed) return;
+    if (this.flashTimer != null || this.disposed) return;
     if (typeof this.ctx.timers?.setInterval !== "function") return;
     this.flashTimer = this.ctx.timers.setInterval(() => {
       this.pollFlash().catch((error) => this.onRpcError(error));
@@ -2790,8 +2778,12 @@ class NeovimClient {
     }
   }
 
+  noteFlashActivity(ms = 1500) {
+    this.flashActiveUntil = Math.max(this.flashActiveUntil || 0, Date.now() + ms);
+  }
+
   async pollFlash() {
-    if (this.disposed || !this.active || !this.settings.flashLabels) return;
+    if (this.disposed || !this.active) return;
     if (!isSourceActive(this.ctx)) {
       this.clearFlash();
       return;
@@ -3524,13 +3516,10 @@ class NeovimClient {
         this.enqueueLeaveInsert();
         return true;
       }
-      if (this.settings.neovimOwnsInsertKeys) {
-        const key = nvimKey(event);
-        if (!key) return false;
-        this.sendKey(key);
-        return true;
-      }
-      return false;
+      const key = nvimKey(event);
+      if (!key) return false;
+      this.sendKey(key);
+      return true;
     }
 
     const key = nvimKey(event);
@@ -4158,26 +4147,24 @@ return true
         value: { run: true, raw: q },
       },
     ];
-    if (this.settings.cmdlineCompletion !== false) {
-      let names = [];
-      try {
-        names = await this.getCompletion(q);
-      } catch (error) {
-        this.record("complete", errorText(error));
-      }
-      const seen = new Set([q]);
-      for (const name of names) {
-        if (typeof name !== "string" || !name) continue;
-        const full = stitchCompletion(q, name);
-        if (!full || full === q || seen.has(full)) continue;
-        seen.add(full);
-        items.push({
-          label: full,
-          detail: tr(this.ctx, "cmdline.completion", "completion", "补全"),
-          value: { complete: true },
-        });
-        if (items.length >= 200) break;
-      }
+    let names = [];
+    try {
+      names = await this.getCompletion(q);
+    } catch (error) {
+      this.record("complete", errorText(error));
+    }
+    const seen = new Set([q]);
+    for (const name of names) {
+      if (typeof name !== "string" || !name) continue;
+      const full = stitchCompletion(q, name);
+      if (!full || full === q || seen.has(full)) continue;
+      seen.add(full);
+      items.push({
+        label: full,
+        detail: tr(this.ctx, "cmdline.completion", "completion", "补全"),
+        value: { complete: true },
+      });
+      if (items.length >= 200) break;
     }
     return items;
   }
@@ -4563,7 +4550,7 @@ return true
   }
 
   handlePromptShow(content, prompt, level) {
-    if (!this.hasQuickPick || this.disposed || this.settings.cmdlinePalette === false) return;
+    if (!this.hasQuickPick || this.disposed) return;
     const text = String(prompt ?? "");
     if (!text.trim()) return;
     this.cmdlineOwned = false;
@@ -6958,11 +6945,12 @@ async function activate(ctx) {
       label: tr(ctx, "settings.sendToNeovimKeys", "Keys sent to Neovim (whitelist)", "交给 Neovim 的快捷键（白名单）"),
       type: "textarea",
       rows: 6,
+      value: DEFAULTS.sendToNeovimKeys,
       help: tr(
         ctx,
         "settings.sendToNeovimKeys.help",
-        "One key per line in Neovim notation, e.g. <C-r> or <A-j>. Optional mode prefix: n:, i:, v:, V:, s:, o:, R:; combine with commas, e.g. i,v:<C-n>. No prefix means all modes. Multi-key sequences, <Leader>, <Plug> and <SID> are not supported. Built-in defaults (immutable): <C-z>, <C-y>.",
-        "每行一个 Neovim 记法按键，例如 <C-r> 或 <A-j>。可选模式前缀：n:、i:、v:、V:、s:、o:、R:；可用逗号组合，例如 i,v:<C-n>。无前缀表示所有模式。不支持多键序列、<Leader>、<Plug>、<SID>。内置默认项（不可编辑）：<C-z>、<C-y>。",
+        "One key per line in Neovim notation, e.g. <C-r> or <A-j>. Optional mode prefix: n:, i:, v:, V:, s:, o:, R:; combine with commas, e.g. i,v:<C-n>. No prefix means all modes. Multi-key sequences, <Leader>, <Plug> and <SID> are not supported. No built-in entries are added; Morz undo/redo shortcuts are detected from the current Morz bindings and consumed in source mode.",
+        "每行一个 Neovim 记法按键，例如 <C-r> 或 <A-j>。可选模式前缀：n:、i:、v:、V:、s:、o:、R:；可用逗号组合，例如 i,v:<C-n>。无前缀表示所有模式。不支持多键序列、<Leader>、<Plug>、<SID>。不包含内置默认项；Morz 的撤销/重做快捷键会按当前绑定自动识别，并在源码模式下屏蔽。",
       ),
     },
     {
@@ -6970,22 +6958,12 @@ async function activate(ctx) {
       label: tr(ctx, "settings.keepInMorzKeys", "Keys kept in Morz (blacklist)", "留给 Morz 的快捷键（黑名单）"),
       type: "textarea",
       rows: 6,
+      value: DEFAULTS.keepInMorzKeys,
       help: tr(
         ctx,
         "settings.keepInMorzKeys.help",
-        "One key per line in the same format as the whitelist. These keys never reach Neovim. Built-in default (immutable): <A-f4>.",
-        "每行一个按键，格式与白名单相同。这些键不会发送给 Neovim。内置默认项（不可编辑）：<A-f4>。",
-      ),
-    },
-    {
-      key: "neovimOwnsInsertKeys",
-      label: tr(ctx, "settings.neovimOwnsInsertKeys", "Let Neovim handle insert-mode keys", "插入模式按键交给 Neovim"),
-      type: "boolean",
-      help: tr(
-        ctx,
-        "settings.neovimOwnsInsertKeys.help",
-        "When enabled, every insert-mode key that is not a host shortcut or blacklisted key is sent to Neovim. Typing stays responsive; Neovim becomes the source of truth for insert-mode text.",
-        "启用后，插入模式下除宿主快捷键和黑名单之外的按键都会发送给 Neovim。打字仍然可响应；插入模式的文本以 Neovim 为准。",
+        "One shortcut per line in the same format as the whitelist. Only shortcuts are kept (Ctrl/Alt/Meta, F1-F24, or Shift+special key); plain keys such as x are ignored. Matching shortcuts are passed through to Morz and never reach Neovim. Built-in default (immutable): <A-f4>.",
+        "每行一个快捷键，格式与白名单相同。只识别快捷键（Ctrl/Alt/Meta、F1-F24 或 Shift+特殊键）；像 x 这样的普通字符会被忽略。命中的快捷键会放行给 Morz，永远不会到达 Neovim。内置默认项（不可编辑）：<A-f4>。",
       ),
     },
     {
@@ -6994,6 +6972,7 @@ async function activate(ctx) {
       type: "number",
       min: 0,
       max: 60000,
+      value: DEFAULTS.rpcQueueTimeout,
       help: tr(
         ctx,
         "settings.rpcQueueTimeout.help",
@@ -7006,6 +6985,7 @@ async function activate(ctx) {
       label: tr(ctx, "settings.extraArgs", "Extra Neovim arguments", "额外 Neovim 参数"),
       type: "textarea",
       rows: 2,
+      value: DEFAULTS.extraArgs,
       help: tr(
         ctx,
         "settings.extraArgs.help",
@@ -7017,12 +6997,14 @@ async function activate(ctx) {
       key: "forceCodeFont",
       label: tr(ctx, "settings.forceCodeFont", "Use code font for source mode", "源码模式使用代码字体"),
       type: "boolean",
+      value: DEFAULTS.forceCodeFont,
       help: tr(ctx, "settings.forceCodeFont.help", "Scoped to source mode only; live preview and reading mode are untouched.", "仅作用于源码模式，实时预览与阅读模式不受影响。"),
     },
     {
       key: "followGuicursor",
       label: tr(ctx, "settings.followGuicursor", "Follow Neovim guicursor", "跟随 Neovim guicursor"),
       type: "boolean",
+      value: DEFAULTS.followGuicursor,
       help: tr(
         ctx,
         "settings.followGuicursor.help",
@@ -7034,6 +7016,7 @@ async function activate(ctx) {
       key: "relativeLineNumbers",
       label: tr(ctx, "settings.relativeLineNumbers", "Relative line numbers", "相对行号"),
       type: "boolean",
+      value: DEFAULTS.relativeLineNumbers,
       help: tr(
         ctx,
         "settings.relativeLineNumbers.help",
@@ -7045,23 +7028,26 @@ async function activate(ctx) {
       key: "showNeovimMessages",
       label: tr(ctx, "settings.showNeovimMessages", "Show Neovim messages as notices", "用通知显示 Neovim 消息"),
       type: "boolean",
+      value: DEFAULTS.showNeovimMessages,
       help: tr(
         ctx,
         "settings.showNeovimMessages.help",
-        "Forward msg_show events to Morz notices. Long output stays in the diagnostics panel.",
-        "把 msg_show 事件转发为 Morz 通知；长输出保留在诊断面板。",
+        "Forward msg_show events to Morz notices. Long output goes to the WebView console.",
+        "把 msg_show 事件转发为 Morz 通知；长输出发送到 WebView 控制台。",
       ),
     },
     {
       key: "showStatus",
       label: tr(ctx, "settings.showStatus", "Show status bar item", "显示状态栏条目"),
       type: "boolean",
+      value: DEFAULTS.showStatus,
     },
     {
       key: "cursorNormal",
       label: tr(ctx, "settings.cursorNormal", "Cursor: normal mode", "光标：普通模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorNormal,
       help: tr(ctx, "settings.cursorNormal.help", "Shape used when Neovim is in normal mode.", "Neovim 普通模式下的光标形状。"),
     },
     {
@@ -7069,30 +7055,35 @@ async function activate(ctx) {
       label: tr(ctx, "settings.cursorInsert", "Cursor: insert mode", "光标：插入模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorInsert,
     },
     {
       key: "cursorVisual",
       label: tr(ctx, "settings.cursorVisual", "Cursor: visual mode", "光标：可视模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorVisual,
     },
     {
       key: "cursorVisualLine",
       label: tr(ctx, "settings.cursorVisualLine", "Cursor: visual-line mode", "光标：可视行模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorVisualLine,
     },
     {
       key: "cursorReplace",
       label: tr(ctx, "settings.cursorReplace", "Cursor: replace mode", "光标：替换模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorReplace,
     },
     {
       key: "cursorCmdline",
       label: tr(ctx, "settings.cursorCmdline", "Cursor: command-line mode", "光标：命令行模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorCmdline,
     },
   ]);
 
@@ -7105,12 +7096,7 @@ async function activate(ctx) {
         notifyShortcutConfig(ctx, state);
         if (state.client) {
           state.client.settings = state.settings;
-          if (state.settings.flashLabels) {
-            state.client.startFlashPolling();
-          } else {
-            state.client.stopFlashPolling();
-            state.client.clearFlash();
-          }
+          state.client.startFlashPolling();
         }
         if (!state.commandBusy) {
           state.autoConnectBlocked = false;
