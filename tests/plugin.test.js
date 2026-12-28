@@ -10,11 +10,14 @@ const root = path.resolve(__dirname, "..");
 test("manifest is a valid native Morz plugin manifest", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
   assert.equal(manifest.sdk, 1);
-  assert.match(manifest.id, /^[a-z0-9-]+$/);
+  assert.match(manifest.id, /^[a-z0-9][a-z0-9._-]*$/);
+  assert.equal(manifest.id, "morz.neovim");
   assert.equal(typeof manifest.name, "string");
   assert.equal(typeof manifest.nameI18n?.zh, "string");
   assert.equal(typeof manifest.description, "string");
   assert.equal(typeof manifest.descriptionI18n?.zh, "string");
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+  assert.equal(pkg.name, "morz.neovim");
   assert.equal(
     ["editing", "navigation", "data", "files", "visualization", "ai", "appearance", "integration", "fun", "other"].includes(
       manifest.category,
@@ -50,6 +53,7 @@ test("manifest icon is a repository-relative 128x128 SVG", () => {
 
 test("main.js follows the native SDK contract", () => {
   const source = fs.readFileSync(path.join(root, "main.js"), "utf8");
+  assert.match(source, /const PLUGIN_ID = "morz\.neovim";/);
   assert.match(source, /module\.exports\s*=\s*\{[\s\S]*activate[\s\S]*deactivate/);
   assert.match(source, /ctx\.i18n\.t\(/);
   assert.match(source, /ctx\.tools/);
@@ -79,7 +83,7 @@ test("main.js follows the native SDK contract", () => {
   }
 });
 
-test("activate registers settings, commands, panel, status bar, and scoped CSS", async () => {
+test("activate registers settings, commands, status bar, and scoped CSS", async () => {
   const originalDocument = global.document;
   const originalMutationObserver = global.MutationObserver;
   const style = {
@@ -119,6 +123,9 @@ test("activate registers settings, commands, panel, status bar, and scoped CSS",
   const notices = [];
   let schema = null;
   let disposed = 0;
+  let panelCalls = 0;
+  let panelSpec = null;
+  let statusCalls = 0;
   const view = {
     dom: { classList: { contains: (name) => name === "md-live" } },
     focus() {},
@@ -149,8 +156,15 @@ test("activate registers settings, commands, panel, status bar, and scoped CSS",
         commands.push(command);
         return () => {};
       },
-      panel: () => () => {},
-      statusBar: () => ({ refresh() {} }),
+      panel: (spec) => {
+        panelCalls += 1;
+        panelSpec = spec;
+        return () => {};
+      },
+      statusBar: () => {
+        statusCalls += 1;
+        return { refresh() {} };
+      },
       notice: (message) => notices.push(message),
       openPanel() {},
       viewMode: () => ({ reading: false, focus: false }),
@@ -174,16 +188,30 @@ test("activate registers settings, commands, panel, status bar, and scoped CSS",
 
   const plugin = require(path.join(root, "main.js"));
   await plugin.activate(ctx);
-  assert.equal(commands.length, 3);
-  assert.deepEqual(commands.map((command) => command.id), ["start", "stop", "reload"]);
+  assert.equal(commands.length, 4);
+  assert.deepEqual(commands.map((command) => command.id), ["start", "stop", "reload", "tools"]);
+  assert.equal(panelCalls, 1);
+  assert.equal(panelSpec?.id, "tools");
+  assert.equal(typeof panelSpec?.render, "function");
+  assert.equal(statusCalls, 1);
   assert.ok(Array.isArray(schema));
   assert.ok(schema.length >= 6);
   assert.ok(schema.some((field) => field.key === "forceCodeFont"));
   assert.equal(schema.some((field) => field.key === "autoStart"), false);
   assert.equal(schema.some((field) => field.key === "stopOnLeave"), false);
   assert.equal(schema.some((field) => field.key === "cleanMode"), false);
+  assert.equal(schema.some((field) => field.key === "neovimOwnsInsertKeys"), false);
   assert.ok(schema.some((field) => field.key === "extraArgs"));
   assert.ok(schema.some((field) => field.key === "sendToNeovimKeys" && field.type === "textarea"));
+  for (const field of schema) {
+    assert.equal(field.value, plugin.__test.DEFAULTS[field.key], `schema default for ${field.key}`);
+  }
+  assert.deepEqual(
+    schema.map((field) => field.key).sort(),
+    Object.keys(plugin.__test.DEFAULTS).sort(),
+  );
+  assert.equal(plugin.__test.DEFAULTS.relativeLineNumbers, false);
+  assert.equal(plugin.__test.DEFAULTS.showNeovimMessages, false);
   const cursorNormal = schema.find((field) => field.key === "cursorNormal");
   assert.ok(cursorNormal && cursorNormal.type === "select");
   assert.equal(cursorNormal.options.length, 12);

@@ -1,5 +1,5 @@
 {
-  "id": "morz-neovim",
+  "id": "morz.neovim",
   "name": "Morz Neovim",
   "nameI18n": {
     "zh": "Morz Neovim"
@@ -10,7 +10,7 @@
     "zh": "在 Morz 源码模式中使用真实 Neovim 编辑"
   },
   "category": "editing",
-  "author": "morz-neovim contributors",
+  "author": "morz.neovim contributors",
   "sdk": 1,
   "main": "main.js",
   "icon": "icon.svg",

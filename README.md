@@ -22,8 +22,8 @@ VSCode Neovim extension. Live preview and reading mode are deliberately untouche
 - Source-mode body text uses the configured **code font** (`--monospace`).
 - Desktop tool runtime handles system Neovim vs downloaded Neovim, checksum, consent, and
   process cleanup.
-- Bilingual settings, commands, panel, status bar, and errors.
-- Diagnostics for tool/session/mode/`vim.g.morz` state.
+- Neovim tools panel: Lua mapping/command generator and quick shortcut list editor.
+- Bilingual settings, commands, status bar, and errors.
 
 ## Requirements
 
@@ -39,11 +39,10 @@ VSCode Neovim extension. Live preview and reading mode are deliberately untouche
 
 ## Install
 
-1. Put `manifest.json` and `main.js` in a folder, for example `morz-neovim/`.
+1. Put `manifest.json` and `main.js` in a folder, for example `morz.neovim/`.
 2. In Morz: **Settings → Plugins → Install from local folder** and select the folder.
 3. Enable the plugin and leave Morz's built-in Vim mode off.
 4. Enter source mode (`Ctrl+/`). On first use, Morz asks for Neovim consent/download.
-5. Click the Neovim status bar item to open diagnostics if something fails.
 
 ## Configuration
 
@@ -63,9 +62,33 @@ else
 end
 ```
 
-`vim.g.morz` is `1` in Morz. `vim.g.morz_plugin` is `"morz-neovim"`;
-`vim.g.morz_version` is the plugin version. The host must set `vim.g.morz` before sourcing the
-user config.
+`vim.g.morz` is `1` in Morz. `vim.g.morz_version` is the Morz host version (for example
+`"0.4.0"`), `vim.g.morz_plugin_name` is `"morz.neovim"`, and `vim.g.morz_plugin_version`
+is this plugin's version. The host must set `vim.g.morz` before sourcing the user config.
+
+### Mapping Morz commands in `init.lua`
+
+Only commands from Morz's application command registry (`ctx.commands`) can be mapped. While
+the Neovim session is active the plugin exposes `:Morz command [id]` and the Lua helper
+`morz_command(id)`:
+
+- `:Morz command <id>` runs that command with `ctx.commands.run(id)`.
+- `:Morz command` with no id opens Morz's built-in command search palette.
+- The command id is completed by the plugin from the current `ctx.commands` registry.
+
+```lua
+if vim.g.morz then
+  vim.keymap.set("n", "<leader>p", "<Cmd>Morz command view.splitRight<CR>")
+  vim.keymap.set("n", "<leader>k", "<Cmd>Morz command<CR>")
+  vim.keymap.set("n", "<leader>r", function()
+    morz_command("morz.neovim:reload")
+  end)
+end
+```
+
+Use any Neovim mapping or key sequence; the argument is the command id from
+`ctx.commands.list()`. Unknown, hidden, or disabled commands show a notice and do not run.
+These entry points never execute Neovim Ex commands or shell commands.
 
 ### Neovim configuration for Morz
 
@@ -86,7 +109,7 @@ if vim.g.morz then
   vim.keymap.set("i", "<C-n>", "<Nop>", { nowait = true })
   vim.keymap.set("i", "<C-p>", "<Nop>", { nowait = true })
 
-  -- The plugin whitelists <C-z> and <C-y> so Morz never receives them.
+  -- Morz undo/redo shortcuts are consumed by the plugin in source mode.
   -- The plugin also maps them to <Nop> at startup; these lines are optional.
   vim.keymap.set({ "n", "i", "v" }, "<C-z>", "<Nop>", { nowait = true })
   vim.keymap.set({ "n", "i", "v" }, "<C-y>", "<Nop>", { nowait = true })
@@ -118,14 +141,13 @@ end
 | --- | --- | --- |
 | Enable Neovim integration | on | Turn the plugin off without uninstalling |
 | Keys sent to Neovim (whitelist) | empty | One Neovim-notation key per line; optional `n:`/`i:`/`v:`/`V:`/`s:`/`o:`/`R:` prefixes. Overrides Morz shortcuts and, in insert mode, is always sent to Neovim |
-| Keys kept in Morz (blacklist) | empty | Same format; these keys never reach Neovim. Insert mode lets Morz handle them; other modes consume them |
-| Let Neovim handle insert-mode keys | on | Every insert-mode key that is not a host shortcut or blacklisted key is sent to Neovim |
+| Keys kept in Morz (blacklist) | empty | Same format; only shortcuts (Ctrl/Alt/Meta, F1–F24, or Shift+special key) are kept and plain keys such as `x` are ignored. Matching shortcuts are passed through to Morz and never reach Neovim |
 | Sync queue timeout (ms) | 10000 | How long a queued Neovim write may block before input pauses and an error is shown. Set `0` to disable the timeout |
 | Extra Neovim arguments | empty | Whitespace-split, quotes supported. Add `--clean` to skip `init.lua`/plugins |
 | Use code font for source mode | on | Scoped `--monospace` override |
 | Follow Neovim `guicursor` | on | Use the shape from `mode_info_set`; per-mode settings are the fallback |
-| Relative line numbers | on | Source-mode gutter shows the distance from the cursor line; the cursor line keeps its absolute number |
-| Show Neovim messages as notices | on | Forward `msg_show` to Morz notices |
+| Relative line numbers | off | Source-mode gutter shows the distance from the cursor line; the cursor line keeps its absolute number |
+| Show Neovim messages as notices | off | Forward `msg_show` to Morz notices |
 | Show status bar item | on | Mode/status indicator |
 | Cursor: normal mode | block | see cursor styles below |
 | Cursor: insert mode | bar | see cursor styles below |
@@ -181,29 +203,32 @@ n:<C-s>
 - Only one key combination per line. Multi-key sequences, `<Leader>`, `<Plug>`, `<SID>` and
   `<expr>` are rejected.
 - Use `<lt>` for `<`, `<Space>` for space, `<Bar>` for `|`, `<Bslash>` for `\`.
-- Built-in whitelist defaults, always active and not editable here: `<C-z>`, `<C-y>`.
-  They are sent to Neovim so Morz undo/redo never receives them. The plugin also maps them to
-  `<Nop>` in Neovim (normal, insert, visual, command-line) so they cannot suspend or scroll.
-- Built-in blacklist default, always active and not editable here: `<A-f4>`.
+- No built-in whitelist defaults are added. Morz's current undo/redo command shortcuts
+  (`edit.undo` / `edit.redo`, read from `ctx.commands.list()` when available, otherwise
+  `Mod-z` and `Mod-y`/`Mod-Shift-z`) are consumed in source mode so Morz undo/redo does not
+  run. The plugin also maps `<C-z>` and `<C-y>` to `<Nop>` in Neovim (normal, insert,
+  visual, command-line) as a safety net so they cannot suspend or scroll.
+- Built-in blacklist default, always active and not editable here: `<A-f4>`. Blacklist
+  entries must be shortcuts (Ctrl/Alt/Meta, `F1`–`F24`, or Shift plus a special key); plain
+  keys such as `x` are ignored.
 - If a key appears in both lists for overlapping modes, that key is disabled and a notice is
   shown. The same rule applies when a user entry conflicts with a built-in default.
-- The diagnostics panel can record a key; it writes the same Neovim notation into the whitelist.
 - Existing JSON lists are read once and rewritten as Neovim notation when settings are loaded.
   An empty JSON list (`[]`) becomes an empty textarea.
 
-Blacklisted keys behave differently by mode: in insert mode they are handed to
-Morz/CodeMirror (and, if Morz does not consume them, the WebView default); in normal, visual,
-replace and command-line mode they are swallowed when the host does not own them, so they
-cannot insert text into the document.
+Blacklisted shortcuts are passed through to Morz/host handling in every mode and are never
+sent to Neovim. Plain typing keys are not shortcuts and are ignored if listed in the
+blacklist.
 
 `ctx.ui.matchesShortcut(event)` decides whether a key belongs to Morz. Whitelisted keys are
 checked first, so a whitelisted key overrides a Morz shortcut. Deleted Morz shortcuts become
 free; rebound defaults stay reserved.
 
-When **Let Neovim handle insert-mode keys** is on, ordinary insert-mode typing is sent to
-Neovim with `nvim_input`. IME composition stays in CodeMirror; after composition ends the
+Ordinary insert-mode typing is sent to Neovim with `nvim_input`. IME composition stays
+in CodeMirror; after composition ends the
 temporary text is removed and the final text is sent to Neovim as input. Neovim is the source
-of truth for document text when both sides changed.
+of truth for document text when both sides changed. IME handling is scoped to source mode;
+live preview and reading mode keep native composition untouched.
 
 Neovim starts automatically when source mode is activated and stays warm when you leave source
 mode. These two behaviors are fixed; they are not configuration items.
@@ -217,6 +242,25 @@ the text, cursor and scroll position have been synchronized.
 Executable path, environment, download source, and checksum are controlled by the host tool
 directory. The plugin cannot override them.
 
+## Neovim tools panel
+
+Open **Neovim: tools** from the command palette or pick **Neovim 工具** in the right
+sidebar. The panel adapts to narrow and wide pane widths.
+
+- **Mapping generator**:
+  - **Key mapping** — enter a Neovim key sequence and choose a Morz command to generate a
+    `vim.keymap.set("n", ...)` snippet for `init.lua`.
+  - **New command** — enter a new Neovim user command name (the first letter is capitalised
+    automatically) and choose a Morz command to generate a
+    `vim.api.nvim_create_user_command(...)` snippet.
+  - Copy the generated Lua with one click.
+- **Shortcut list editor** for the whitelist and blacklist:
+  - Click **Record shortcut** and press a key combination; it is converted to Neovim key
+    notation and appended to that list.
+  - Delete individual entries with `×`.
+  - Malformed entries or unsupported shortcuts such as a plain `w` are highlighted in red;
+    **Remove invalid** deletes them all in one click.
+
 ## Commands
 
 - **Neovim: start** — start and connect Neovim, or attach to an existing session.
@@ -224,8 +268,7 @@ directory. The plugin cannot override them.
 - **Neovim: stop** — disconnect and stop Neovim. Sets `enabled = false`.
 - **Neovim: reload** — restart Neovim and connect, or start it if it was not running.
   Sets `enabled = true`.
-
-The diagnostics panel is still available by clicking the Neovim status bar item.
+- **Neovim: tools** — open the Neovim tools panel.
 
 ## Source-mode isolation
 
@@ -286,8 +329,8 @@ Start at [`docs/README.md`](docs/README.md) — the documentation index.
   buffer. Read-only documents are detected with `active.isReadOnly()` and `vault.stat()`
   before saving.
 - Neovim messages are shown as short notices. Internal logs (`record()`, `:messages`, stderr,
-  rename and save events) go only to the WebView console as `[morz-neovim] …`; there is no
-  file log or in-panel history. Writing `*.log` next to `main.js` is not possible.
+  rename and save events) go only to the WebView console as `[morz.neovim] …`; there is no
+  file log. Writing `*.log` next to `main.js` is not possible.
 - Undo is still not one unified history: normal-mode undo is Neovim's, insert typing also has
   a CodeMirror history. Each Insert session is joined into one Neovim undo block.
 - `.` uses Neovim's redo buffer, populated by replaying the last insert session in a

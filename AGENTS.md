@@ -105,7 +105,8 @@ Morz plugin (this repository)
 
 The host provides only the process and stdio. It does not parse msgpack, sync buffers, or
 provide a Neovim adapter. `vim.g.morz` is set by the host baseline `--cmd` before user
-`init.lua`; the plugin appends `vim.g.morz_plugin` and `vim.g.morz_version`.
+`init.lua`; the plugin appends `vim.g.morz_version` (host version),
+`vim.g.morz_plugin_name`, and `vim.g.morz_plugin_version`.
 
 ## Repository layout (strict)
 
@@ -113,7 +114,7 @@ The layout below is **normative**. `tests/layout.test.js` enforces it and `npm r
 runs that test, so a violation fails the build.
 
 ```text
-morz-neovim/
+morz.neovim/
 ├── .gitignore
 ├── AGENTS.md                 # project overview, repository layout, rule document index
 ├── CHANGELOG.md              # released + [Unreleased] changes

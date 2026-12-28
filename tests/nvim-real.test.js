@@ -177,7 +177,7 @@ maybe("real nvim --embed: handshake, buffer sync and autocmd events", async (t) 
   await rpc.request("nvim_command", ["qa!"]).catch(() => {});
 });
 
-maybe("real nvim: undojoin merges API edits into one undo block", async (t) => {
+maybe("real nvim: undojoin is limited to the active insert session", async (t) => {
   const child = spawn("nvim", ["-N", "--clean", "--embed"], { stdio: ["pipe", "pipe", "pipe"] });
   const proc = createProcessAdapter(child);
   const timers = {
@@ -185,6 +185,7 @@ maybe("real nvim: undojoin merges API edits into one undo block", async (t) => {
     clear: (id) => clearTimeout(id),
   };
   const rpc = new RpcClient(proc, () => {}, () => {}, timers);
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   t.after(() => {
     try {
       rpc.dispose();
@@ -211,23 +212,72 @@ maybe("real nvim: undojoin merges API edits into one undo block", async (t) => {
   await rpc.request("nvim_buf_set_option", [buf, "undolevels", levels]);
   await rpc.request("nvim_buf_set_option", [buf, "modified", false]);
 
-  // Two API edits in one undo block: `undojoin` must run inside the same Lua call.
-  await rpc.request("nvim_exec_lua", [
-    plugin.__test.setTextLua,
-    [buf, [[0, 0, 0, 0, ["X"]]], false],
-  ]);
-  await rpc.request("nvim_exec_lua", [
-    plugin.__test.setTextLua,
-    [buf, [[0, 1, 0, 1, ["Y"]]], true],
-  ]);
-  assert.deepEqual(await rpc.request("nvim_buf_get_lines", [buf, 0, -1, false]), ["XYabc"]);
+  const getLines = () => rpc.request("nvim_buf_get_lines", [buf, 0, -1, false]);
+  const setText = (patches) =>
+    rpc.request("nvim_exec_lua", [plugin.__test.setTextLua, [buf, patches]]);
+  const setLines = (first, last, lines) =>
+    rpc.request("nvim_exec_lua", [plugin.__test.setLinesLua, [buf, first, last, false, lines]]);
+  const waitMode = async (prefix) => {
+    for (let i = 0; i < 100; i += 1) {
+      const mode = await rpc.request("nvim_get_mode", []);
+      if (String(mode.mode || "").startsWith(prefix)) return;
+      await wait(20);
+    }
+    assert.fail(`timed out waiting for ${prefix} mode`);
+  };
+  const waitText = async (expected) => {
+    for (let i = 0; i < 100; i += 1) {
+      if (JSON.stringify(await getLines()) === JSON.stringify(expected)) return;
+      await wait(20);
+    }
+    assert.deepEqual(await getLines(), expected);
+  };
+  const undoOnce = async () => {
+    await rpc.request("nvim_input", ["<Esc>"]);
+    await waitMode("n");
+    await rpc.request("nvim_input", ["u"]);
+    await wait(150);
+  };
 
+  // Normal mode: a local patch must not undojoin into a previous normal-mode
+  // undo block.
+  await rpc.request("nvim_input", ["x"]);
+  await wait(120);
+  assert.deepEqual(await getLines(), ["bc"]);
+  await setText([[0, 0, 0, 0, ["X"]]]);
+  assert.deepEqual(await getLines(), ["Xbc"]);
   await rpc.request("nvim_input", ["u"]);
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await wait(150);
+  assert.deepEqual(await getLines(), ["bc"], "normal-mode patch must stay out of the prior block");
+  await rpc.request("nvim_input", ["u"]);
+  await wait(150);
+  assert.deepEqual(await getLines(), ["abc"]);
+
+  // Insert mode: the first local edit starts the block; later patches and the
+  // full-diff fallback join the same insert session.
+  await rpc.request("nvim_win_set_cursor", [0, [1, 0]]);
+  await rpc.request("nvim_input", ["i"]);
+  await waitMode("i");
+  await setText([[0, 0, 0, 0, ["Q"]]]);
+  await setText([[0, 1, 0, 1, ["R"]]]);
+  await setLines(0, 1, ["SQRabc"]);
+  assert.deepEqual(await getLines(), ["SQRabc"]);
+  await undoOnce();
+  assert.deepEqual(await getLines(), ["abc"], "one undo should revert the whole insert session");
+
+  // Keys typed in insert mode and a following local patch share one undo block.
+  await rpc.request("nvim_win_set_cursor", [0, [1, 0]]);
+  await rpc.request("nvim_input", ["i"]);
+  await waitMode("i");
+  await rpc.request("nvim_input", ["T"]);
+  await waitText(["Tabc"]);
+  await setText([[0, 1, 0, 1, ["U"]]]);
+  assert.deepEqual(await getLines(), ["TUabc"]);
+  await undoOnce();
   assert.deepEqual(
-    await rpc.request("nvim_buf_get_lines", [buf, 0, -1, false]),
+    await getLines(),
     ["abc"],
-    "u should undo the whole joined insert block",
+    "typed insert text and the later local patch should undo together",
   );
 
   await rpc.request("nvim_command", ["qa!"]).catch(() => {});
