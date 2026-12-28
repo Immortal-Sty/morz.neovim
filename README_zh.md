@@ -19,8 +19,8 @@ Neovim 扩展。实时预览与阅读模式刻意保持不受影响。
 - 宿主基线 `--cmd` 会在用户的 `init.lua` 之前设置 `vim.g.morz`。
 - 源码模式正文使用已配置的**代码字体**（`--monospace`）。
 - 桌面工具运行时负责系统 Neovim 与下载版 Neovim 的选择、校验和、授权与进程清理。
-- 设置、命令、面板、状态栏与错误提示均为双语。
-- 诊断覆盖工具/会话/模式/`vim.g.morz` 状态。
+- Neovim 工具面板：Lua 映射/命令生成器与快捷键名单快速编辑器。
+- 设置、命令、状态栏与错误提示均为双语。
 
 ## 环境要求
 
@@ -35,11 +35,10 @@ Neovim 扩展。实时预览与阅读模式刻意保持不受影响。
 
 ## 安装
 
-1. 把 `manifest.json` 和 `main.js` 放进一个文件夹，例如 `morz-neovim/`。
+1. 把 `manifest.json` 和 `main.js` 放进一个文件夹，例如 `morz.neovim/`。
 2. 在 Morz 中：**设置 → 插件 → 从本地文件夹安装**，选择该文件夹。
 3. 启用插件，并保持 Morz 内置的 Vim 模式关闭。
 4. 进入源码模式（`Ctrl+/`）。首次使用时会请求 Neovim 授权/下载。
-5. 如果出现问题，点击状态栏的 Neovim 状态项打开诊断。
 
 ## 配置
 
@@ -59,8 +58,32 @@ else
 end
 ```
 
-在 Morz 中 `vim.g.morz` 为 `1`。`vim.g.morz_plugin` 为 `"morz-neovim"`；
-`vim.g.morz_version` 是插件版本。宿主必须在加载用户配置之前设置 `vim.g.morz`。
+在 Morz 中 `vim.g.morz` 为 `1`。`vim.g.morz_version` 是 Morz 宿主版本（例如
+`"0.4.0"`），`vim.g.morz_plugin_name` 为 `"morz.neovim"`，`vim.g.morz_plugin_version`
+是当前插件版本。宿主必须在加载用户配置之前设置 `vim.g.morz`。
+
+### 在 `init.lua` 中映射 Morz 命令
+
+只能映射 Morz 应用命令注册表（`ctx.commands`）中的命令。Neovim 会话激活后，插件提供
+`:Morz command [id]` 和 Lua 辅助函数 `morz_command(id)`：
+
+- `:Morz command <id>` 通过 `ctx.commands.run(id)` 执行指定命令。
+- 不带 id 的 `:Morz command` 会唤出 Morz 自带的命令搜索面板。
+- 命令 id 由插件根据当前 `ctx.commands` 注册表主动提供补全。
+
+```lua
+if vim.g.morz then
+  vim.keymap.set("n", "<leader>p", "<Cmd>Morz command view.splitRight<CR>")
+  vim.keymap.set("n", "<leader>k", "<Cmd>Morz command<CR>")
+  vim.keymap.set("n", "<leader>r", function()
+    morz_command("morz.neovim:reload")
+  end)
+end
+```
+
+可以使用任意 Neovim 映射或按键序列；参数是 `ctx.commands.list()` 中的命令 id。未知、
+隐藏或当前不可用的命令会显示提示并且不会执行。这些入口不会执行 Neovim Ex 命令或 shell
+命令。
 
 ### 为 Morz 配置 Neovim
 
@@ -81,7 +104,7 @@ if vim.g.morz then
   vim.keymap.set("i", "<C-n>", "<Nop>", { nowait = true })
   vim.keymap.set("i", "<C-p>", "<Nop>", { nowait = true })
 
-  -- 插件把 <C-z> 和 <C-y> 加入白名单，Morz 永远不会收到它们。
+  -- Morz 的撤销/重做快捷键会在源码模式下被插件屏蔽。
   -- 插件启动时也会把它们映射为 <Nop>；这两行是可选的。
   vim.keymap.set({ "n", "i", "v" }, "<C-z>", "<Nop>", { nowait = true })
   vim.keymap.set({ "n", "i", "v" }, "<C-y>", "<Nop>", { nowait = true })
@@ -109,14 +132,13 @@ end
 | --- | --- | --- |
 | 启用 Neovim 集成 | 开 | 在不卸载的情况下关闭插件 |
 | 发送给 Neovim 的按键（白名单） | 空 | 每行一个 Neovim 记法按键；可选 `n:`/`i:`/`v:`/`V:`/`s:`/`o:`/`R:` 前缀。覆盖 Morz 快捷键；插入模式下始终发送给 Neovim |
-| 保留在 Morz 的按键（黑名单） | 空 | 格式相同；这些按键永远不会到达 Neovim。插入模式交给 Morz 处理；其他模式直接吞掉 |
-| 让 Neovim 处理插入模式按键 | 开 | 除宿主快捷键与黑名单按键外，每个插入模式按键都发送给 Neovim |
+| 保留在 Morz 的按键（黑名单） | 空 | 格式相同；只识别快捷键（Ctrl/Alt/Meta、F1–F24 或 Shift+特殊键），像 `x` 这样的普通字符会被忽略。命中的快捷键会放行给 Morz，永远不会到达 Neovim |
 | 同步队列超时（毫秒） | 10000 | 队列中的 Neovim 写入阻塞多久后暂停输入并报错。设为 `0` 关闭超时 |
 | 额外 Neovim 参数 | 空 | 按空白拆分，支持引号。加 `--clean` 可跳过 `init.lua`/插件 |
 | 源码模式使用代码字体 | 开 | 作用域内的 `--monospace` 覆盖 |
 | 跟随 Neovim `guicursor` | 开 | 使用 `mode_info_set` 的形状；逐模式设置作为回退 |
-| 相对行号 | 开 | 源码模式行号显示与光标行的距离；光标行保留绝对行号 |
-| 将 Neovim 消息显示为提示 | 开 | 把 `msg_show` 转发为 Morz 提示 |
+| 相对行号 | 关 | 源码模式行号显示与光标行的距离；光标行保留绝对行号 |
+| 将 Neovim 消息显示为提示 | 关 | 把 `msg_show` 转发为 Morz 提示 |
 | 显示状态栏项 | 开 | 模式/状态指示器 |
 | 光标：普通模式 | block | 见下方光标样式 |
 | 光标：插入模式 | bar | 见下方光标样式 |
@@ -166,26 +188,28 @@ n:<C-s>
 - 用逗号组合前缀，例如 `i,v:<C-n>`。
 - 每行只允许一个按键组合。多键序列、`<Leader>`、`<Plug>`、`<SID>` 与 `<expr>` 会被拒绝。
 - 用 `<lt>` 表示 `<`，`<Space>` 表示空格，`<Bar>` 表示 `|`，`<Bslash>` 表示 `\`。
-- 内置白名单默认值，始终生效且不能在此编辑：`<C-z>`、`<C-y>`。它们会发送给 Neovim，
-  因此 Morz 的撤销/重做永远收不到。插件还会在 Neovim 中把它们映射为 `<Nop>`
-  （普通、插入、可视、命令行模式），使它们无法挂起或滚动。
-- 内置黑名单默认值，始终生效且不能在此编辑：`<A-f4>`。
+- 不包含内置白名单默认项。Morz 当前的撤销/重做命令快捷键（`edit.undo` / `edit.redo`，
+  可用时从 `ctx.commands.list()` 读取，否则回退为 `Mod-z` 与 `Mod-y`/`Mod-Shift-z`）
+  会在源码模式下被插件屏蔽，因此 Morz 的撤销/重做不会执行。插件还会在 Neovim 中把
+  `<C-z>` 与 `<C-y>` 映射为 `<Nop>`（普通、插入、可视、命令行模式）作为安全网，使它们
+  无法挂起或滚动。
+- 内置黑名单默认值，始终生效且不能在此编辑：`<A-f4>`。黑名单条目必须是快捷键
+  （Ctrl/Alt/Meta、`F1`–`F24` 或 Shift+特殊键）；像 `x` 这样的普通字符会被忽略。
 - 如果某个按键在重叠模式下同时出现在两个列表中，该按键会被禁用并显示提示。用户条目
   与内置默认值冲突时同样适用。
-- 诊断面板可以录制按键；它会把同样的 Neovim 记法写入白名单。
 - 已有的 JSON 列表在加载设置时读取一次，并改写为 Neovim 记法。空的 JSON 列表（`[]`）
   会变成空文本框。
 
-黑名单按键的行为随模式不同：插入模式下交给 Morz/CodeMirror（如果 Morz 不消费，则交给
-WebView 默认行为）；普通、可视、替换与命令行模式下，如果宿主不拥有该键就直接吞掉，因此
-它们无法向文档插入文本。
+黑名单快捷键在任何模式下都会放行给 Morz/宿主处理，永远不会发送给 Neovim。普通输入
+字符不是快捷键，写进黑名单也会被忽略。
 
 `ctx.ui.matchesShortcut(event)` 判断按键是否属于 Morz。白名单按键先检查，因此白名单
 按键会覆盖 Morz 快捷键。被删除的 Morz 快捷键变为空闲；被重新绑定的默认键仍然保留。
 
-开启**让 Neovim 处理插入模式按键**后，普通的插入模式输入会通过 `nvim_input` 发送给
-Neovim。IME 组合停留在 CodeMirror 中；组合结束后移除临时文本，并把最终文本作为输入发送
-给 Neovim。当两侧都发生变化时，以 Neovim 作为文档文本的事实来源。
+普通的插入模式输入会通过 `nvim_input` 发送给 Neovim。IME 组合停留在 CodeMirror 中；
+组合结束后移除临时文本，并把最终文本作为输入发送
+给 Neovim。当两侧都发生变化时，以 Neovim 作为文档文本的事实来源。IME 处理仅限源码
+模式；实时预览与阅读模式保持原生组合输入不变。
 
 激活源码模式时 Neovim 自动启动，离开源码模式后保持热启动。这两个行为固定，不是配置项。
 
@@ -196,14 +220,28 @@ Neovim。IME 组合停留在 CodeMirror 中；组合结束后移除临时文本�
 
 可执行文件路径、环境变量、下载来源与校验和都由宿主工具目录控制，插件无法覆盖。
 
+## Neovim 工具面板
+
+从命令面板打开 **Neovim: tools**，或在右侧栏选择 **Neovim 工具**。面板会自适应窄栏和宽栏宽度。
+
+- **映射生成器**：
+  - **键映射** — 输入 Neovim 键序列并选择 Morz 命令，生成用于 `init.lua` 的
+    `vim.keymap.set("n", ...)` 配置。
+  - **新建命令** — 输入新的 Neovim 用户命令名（首字母自动大写）并选择 Morz 命令，生成
+    `vim.api.nvim_create_user_command(...)` 配置。
+  - 支持一键复制生成的 Lua。
+- **快捷键名单编辑器**（白名单 / 黑名单）：
+  - 点击**录入快捷键**后按下按键组合，会自动转换为 Neovim 键语法并追加到对应名单。
+  - 每个条目都可以用 `×` 删除。
+  - 语法错误或不支持的快捷键（例如普通字母 `w`）会以红色显示，并可点击**删除无效项**一键清理。
+
 ## 命令
 
 - **Neovim: start** — 启动并连接 Neovim，或附加到已有会话。设置 `enabled = true`。
 - **Neovim: stop** — 断开并停止 Neovim。设置 `enabled = false`。
 - **Neovim: reload** — 重启 Neovim 并连接；如果之前未运行则直接启动。设置
   `enabled = true`。
-
-仍可点击状态栏的 Neovim 状态项打开诊断面板。
+- **Neovim: tools** — 打开 Neovim 工具面板。
 
 ## 源码模式隔离
 
@@ -225,13 +263,6 @@ npm run check  # 布局 + 语法 + 必需文档/manifest 检查 + 测试
 测试覆盖 msgpack 往返、RPC 分帧、UTF-16/字节位置转换、行差异、按键记法、manifest/权限、
 仓库布局，以及一个假的 `ctx.tools` 进程。
 
-仓库规则：
-
-- [`AGENTS.md`](AGENTS.md)
-- [`docs/rules-for-agent/MORZ-PLUGIN-RULES.md`](docs/rules-for-agent/MORZ-PLUGIN-RULES.md)
-- [`docs/rules-for-agent/GIT-WORKFLOW.md`](docs/rules-for-agent/GIT-WORKFLOW.md)
-- [`docs/rules-for-agent/CHANGELOG-VERSIONING.md`](docs/rules-for-agent/CHANGELOG-VERSIONING.md)
-
 ## 文档
 
 从 [`docs/README.md`](docs/README.md) 开始——它是文档索引。
@@ -240,7 +271,6 @@ npm run check  # 布局 + 语法 + 必需文档/manifest 检查 + 测试
 - [Plugin SDK](https://morz.app/docs/plugin-sdk) — 官方 API 参考，包括 `ctx.tools`。
 - [Plugin development](https://morz.app/docs/plugin-development) — 官方开发指南。
 - [Publishing](https://morz.app/docs/publishing) — 市场收录与发布流程。
-- [`docs/rules-for-agent/`](docs/rules-for-agent/) — 仓库流程规则。
 
 ## 限制
 
@@ -266,7 +296,7 @@ npm run check  # 布局 + 语法 + 必需文档/manifest 检查 + 测试
   `saveAs(path)`，由宿主确认覆盖，并重新绑定标签/Neovim 缓冲区。只读文档在保存前通过
   `active.isReadOnly()` 与 `vault.stat()` 检测。
 - Neovim 消息以短提示显示。内部日志（`record()`、`:messages`、stderr、重命名与保存事件）
-  只以 `[morz-neovim] …` 形式写入 WebView 控制台；没有文件日志，也没有面板内历史。
+  只以 `[morz.neovim] …` 形式写入 WebView 控制台；没有文件日志。
   无法在 `main.js` 旁写 `*.log`。
 - 撤销仍未统一为单一历史：普通模式撤销属于 Neovim，插入输入也有 CodeMirror 历史。
   每个 Insert 会话合并为一个 Neovim 撤销块。
@@ -280,6 +310,8 @@ npm run check  # 布局 + 语法 + 必需文档/manifest 检查 + 测试
 - flash.nvim 标签以约 150 ms 的间隔从 `flash` 命名空间的 extmark 读取。flash 的字符
   模式只有在 `jump_labels = true` 时才显示标签；搜索/treesitter 模式通常会显示。其他
   命名空间的虚拟文本尚未渲染。
+- 在 Neovim 运行期间禁用插件时，宿主回收工具进程会让插件行等待约一秒；编辑器本身仍保持
+  可响应。
 
 ## 许可证
 

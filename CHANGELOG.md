@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
+### Added
+
+- **tools panel**: add the responsive Neovim tools panel with a Lua mapping/command
+  generator and a whitelist/blacklist shortcut editor with key recording, validation and
+  invalid-entry cleanup.
+- **commands**: expose `:Morz command [id]` / `morz_command(id)` in Neovim so `init.lua`
+  mappings can invoke Morz application commands from `ctx.commands`, open Morz's command
+  search palette with no id, and complete ids from the live registry.
+
+### Changed
+
+- **config**: rename `vim.g.morz_plugin` to `vim.g.morz_plugin_name`, add
+  `vim.g.morz_plugin_version` for this plugin's version, and set `vim.g.morz_version` to
+  the Morz host version.
+- **branding**: rename the plugin id and package from `morz-neovim` to `morz.neovim`.
+- **perf**: reduce hot-path work: cache line offsets and compute UTF-8 byte
+  columns without allocating buffers, read only the current line for cursor
+  sync, apply changes directly to the line array, merge cursor updates into
+  text-sync Lua calls, combine buffer creation and `clearUndo` into single Lua
+  requests, coalesce visual updates into animation frames with cached caret
+  text styles, poll flash labels only while active, gate `syncTarget` on
+  actual target changes, and write msgpack bytes into a growable buffer.
+- **shortcuts**: pass blacklisted shortcuts through to Morz instead of swallowing them, and
+  ignore non-shortcut blacklist entries such as plain `x`.
+- **shortcuts**: stop adding `<C-z>`/`<C-y>` to the default whitelist. Resolve Morz's current
+  `edit.undo` / `edit.redo` shortcuts from `ctx.commands.list()` (falling back to `Mod-z` and
+  `Mod-y` / `Mod-Shift-z`) and consume them in source mode, so rebinding undo/redo is
+  shielded too.
+- **lifecycle**: close RPC and start one non-blocking `kill()` on dispose instead of sending
+  `qa!` and awaiting `end()`. The host still revokes the tool process, so disabling while
+  Neovim runs can wait about a second.
+- **docs**: split rule documents into generic `docs/rules-for-agent/` and project-specific
+  `docs/rules-for-project/` folders, make each folder's `README.md` its lead rule document,
+  make `AGENTS.md` the sole rule index, replace the PowerShell commit script with a portable
+  `git-commit.sh` that takes `--type`, `--description`, `--scope`, `--breaking` and
+  `--amend`, and require release tags to omit the `v` prefix.
+
+### Removed
+
+- **settings**: remove the `neovimOwnsInsertKeys` option; insert-mode keys are always forwarded
+  to Neovim. Remove the hidden forced-on settings (`flashLabels`, `cmdlinePalette`,
+  `cmdlineCompletion`) and their dead disabled branches.
+- **diagnostics**: remove the Neovim diagnostics panel and its shortcut recorder; the status
+  bar item remains as a display-only mode indicator.
+
+### Fixed
+
+- **settings**: declare each schema field's default `value` from `DEFAULTS` so the Morz
+  settings form shows the same defaults the plugin runs with; change `relativeLineNumbers`
+  and `showNeovimMessages` defaults to off.
+- **undo**: merge every local text patch into the active Neovim insert undo block (only
+  in insert mode when `undotree().synced == 0`), including full-diff fallbacks; normal-mode
+  patches never call `undojoin`.
+- **ime**: handle composition only for the active source-mode view; live preview and reading
+  mode keep native IME input and no longer lose composed text on `compositionend`.
+
 ## [0.3.2] - 2026-12-13
 
 ### Fixed
@@ -307,7 +365,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clear the initial buffer setup from Neovim's undo history so `u` only undoes edits.
 - Treat cursor/mode RPC timeouts as recoverable instead of terminating the session.
 
-[Unreleased]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/Immortal-Sty/morz-neovim/compare/0.4.0...HEAD
+[0.4.0]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.2...0.4.0
 [0.3.2]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.2.0...v0.3.0

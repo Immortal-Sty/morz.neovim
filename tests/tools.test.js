@@ -52,9 +52,11 @@ test("ctx.tools bridge starts Neovim, performs handshake, and syncs a buffer", a
   const dataListeners = [];
   const dispatchCalls = [];
   const commands = new Map();
+  const ranHostCommands = [];
   const enabledValues = [];
   let viewModeHandler = null;
   let reading = false;
+  let registeredExtensions = null;
 
   const view = {
     state: {
@@ -69,6 +71,7 @@ test("ctx.tools bridge starts Neovim, performs handshake, and syncs a buffer", a
       dispatchCalls.push(spec);
     },
   };
+  let activeView = view;
 
   const emitNotification = (message) => {
     const frame = encodeMsgpack(message);
@@ -88,12 +91,15 @@ test("ctx.tools bridge starts Neovim, performs handshake, and syncs a buffer", a
         result = [1, { version: { major: 0, minor: 10, patch: 4 } }];
       } else if (method === "nvim_create_buf") {
         result = { __nvimType: "Buffer", id: 1 };
+      } else if (
+        method === "nvim_exec_lua" &&
+        String(params?.[0] || "").includes("nvim_create_buf")
+      ) {
+        result = 1;
       } else if (method === "nvim_get_mode") {
         result = { mode: "n", blocking: false };
       } else if (method === "nvim_win_get_cursor") {
         result = [1, 0];
-      } else if (method === "nvim_get_var") {
-        result = 1;
       }
       queueMicrotask(() => {
         const frame = encodeMsgpack([1, id, null, result]);
@@ -155,13 +161,16 @@ test("ctx.tools bridge starts Neovim, performs handshake, and syncs a buffer", a
       onPathChange: () => () => {},
     },
     editor: {
-      view: () => view,
-      mode: () => "source",
+      view: () => activeView,
+      mode: () => (activeView.dom?.classList?.contains("md-live") ? "live" : "source"),
       cm: {
         ViewPlugin: { fromClass: (cls) => ({ cls }) },
         EditorView: { updateListener: { of: (fn) => ({ fn }) } },
       },
-      registerExtension: () => () => {},
+      registerExtension: (ext) => {
+        registeredExtensions = ext;
+        return () => {};
+      },
     },
     ui: {
       command: (command) => {
@@ -186,6 +195,14 @@ test("ctx.tools bridge starts Neovim, performs handshake, and syncs a buffer", a
       defineSchema() {},
       onChange: () => () => {},
     },
+    commands: {
+      list: () => [{ id: "view.splitRight" }, { id: "view.commandPalette" }],
+      run: async (id) => {
+        ranHostCommands.push(id);
+        return id !== "unavailable.command";
+      },
+      onChange: () => () => {},
+    },
     timers: {
       setTimeout: (fn, ms) => setTimeout(fn, ms),
       clear: (id) => clearTimeout(id),
@@ -194,31 +211,64 @@ test("ctx.tools bridge starts Neovim, performs handshake, and syncs a buffer", a
     onDispose() {},
   };
 
+  const originalBuild = globalThis.__BUILD__;
+  globalThis.__BUILD__ = "0.4.0 @ 2026-12-27T09:07:35.688Z";
   await plugin.activate(ctx);
   await new Promise((resolve) => setTimeout(resolve, 40));
 
   assert.equal(getCalls, 1);
   assert.equal(spawnArgs.length, 1);
-  assert.ok(spawnArgs[0].some((arg) => arg.includes("g:morz_plugin")));
-  assert.ok(spawnArgs[0].some((arg) => arg.includes("g:morz_version")));
+  assert.ok(spawnArgs[0].includes("let g:morz_plugin_name='morz.neovim'"));
+  assert.ok(spawnArgs[0].includes("let g:morz_plugin_version='0.1.0'"));
+  assert.ok(spawnArgs[0].includes("let g:morz_version='0.4.0'"));
+  assert.equal(spawnArgs[0].some((arg) => arg.includes("g:morz_plugin'")), false);
   const methods = calls.map((call) => call.method);
   for (const method of [
     "nvim_get_api_info",
     "nvim_set_client_info",
-    "nvim_create_buf",
-    "nvim_buf_set_lines",
     "nvim_buf_attach",
     "nvim_set_current_buf",
     "nvim_win_set_cursor",
     "nvim_get_mode",
-    "nvim_get_var",
   ]) {
     assert.ok(methods.includes(method), `expected ${method} RPC`);
   }
+  assert.ok(
+    calls.some(
+      (call) =>
+        call.method === "nvim_exec_lua" &&
+        String(call.params?.[0] || "").includes("nvim_create_buf"),
+    ),
+    "buffer creation should be combined into one Lua call",
+  );
+  const syncedCommands = calls.find(
+    (call) =>
+      call.method === "nvim_exec_lua" &&
+      String(call.params?.[0] || "").includes("_G.morz_command_ids = ids"),
+  );
+  assert.ok(syncedCommands, "command ids should be synced for completion");
+  assert.deepEqual(syncedCommands.params?.[1]?.[0], ["view.splitRight", "view.commandPalette"]);
   assert.equal(rootElement.classList.values.get("morz-neovim-force-code-font"), true);
   assert.equal(rootElement.classList.values.get("morz-neovim-cursor-block"), true);
   assert.equal(rootElement.classList.values.get("morz-neovim-reading"), false);
   assert.equal(notices.some((entry) => entry.options?.kind === "error"), false);
+
+  emitNotification([2, "morz_command", ["view.splitRight"]]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(ranHostCommands, ["view.splitRight"]);
+  assert.equal(notices.some((entry) => entry.options?.kind === "error"), false);
+  emitNotification([2, "morz_command_palette", []]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(ranHostCommands.at(-1), "view.commandPalette");
+  emitNotification([2, "morz_command", [" unavailable.command "]]);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(ranHostCommands.at(-1), "unavailable.command");
+  assert.ok(
+    notices.some(
+      (entry) =>
+        entry.options?.kind === "error" && entry.message.includes("unavailable.command"),
+    ),
+  );
 
   emitNotification([
     2,
@@ -230,6 +280,63 @@ test("ctx.tools bridge starts Neovim, performs handshake, and syncs a buffer", a
     dispatchCalls.some((spec) => spec.changes?.insert === "hello world\n"),
     "Neovim line events should update the editor",
   );
+
+  // Live preview composition must not be treated as source-mode IME input:
+  // the source IME path deletes the composed text and forwards it to Neovim.
+  const liveListeners = new Map();
+  const liveContent = {
+    addEventListener(type, fn) {
+      if (!liveListeners.has(type)) liveListeners.set(type, new Set());
+      liveListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      liveListeners.get(type)?.delete(fn);
+    },
+    emit(type) {
+      for (const fn of [...(liveListeners.get(type) ?? [])]) fn();
+    },
+  };
+  let liveText = "";
+  const liveDispatches = [];
+  const liveView = {
+    get state() {
+      return {
+        doc: {
+          length: liveText.length,
+          sliceString: (from, to) => liveText.slice(from, to),
+          toString: () => liveText,
+        },
+        selection: { main: { from: 0, to: 0, head: liveText.length, empty: true } },
+      };
+    },
+    dom: { classList: { contains: (name) => name === "md-live" } },
+    contentDOM: liveContent,
+    scrollDOM: { addEventListener() {}, removeEventListener() {} },
+    composing: false,
+    focus() {},
+    dispatch(spec) {
+      liveDispatches.push(spec);
+    },
+  };
+  const PluginClass = registeredExtensions[0].cls;
+  const livePlugin = new PluginClass(liveView);
+  activeView = liveView;
+  const beforeImeCalls = calls.length;
+  liveContent.emit("compositionstart");
+  liveText = "中文";
+  liveContent.emit("compositionend");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(liveDispatches, [], "live preview IME text must stay in the document");
+  assert.equal(
+    calls
+      .slice(beforeImeCalls)
+      .filter((call) => call.method === "nvim_input")
+      .some((call) => String(call.params?.[0] ?? "").includes("中文")),
+    false,
+    "live preview IME text must not be forwarded to Neovim",
+  );
+  livePlugin.destroy();
+  activeView = view;
 
   reading = true;
   viewModeHandler?.();
@@ -254,5 +361,7 @@ test("ctx.tools bridge starts Neovim, performs handshake, and syncs a buffer", a
   plugin.deactivate();
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(killed, true);
+  if (originalBuild === undefined) delete globalThis.__BUILD__;
+  else globalThis.__BUILD__ = originalBuild;
 });
 

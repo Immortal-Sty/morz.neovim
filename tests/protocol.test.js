@@ -8,7 +8,10 @@ const plugin = require(path.resolve(__dirname, "..", "main.js"));
 const {
   encodeMsgpack,
   decodeMsgpack,
+  disposeRpcAndProcess,
   splitLines,
+  utf8ByteLength,
+  docLineByteAt,
   lineStartOffset,
   offsetToLineByte,
   lineByteToOffset,
@@ -35,6 +38,10 @@ const {
   marginCaretBox,
   firstGrapheme,
   caretShouldBlink,
+  parseHostShortcut,
+  hostShortcutIdFromEvent,
+  hostUndoRedoShortcutsFromCommands,
+  defaultHostUndoRedoShortcuts,
   relativeLineLabel,
   diffLines,
   lineEventChange,
@@ -46,6 +53,7 @@ const {
   eventSignature,
   parseShortcutConfig,
   parseKeyList,
+  isShortcutDescriptor,
   buildShortcutConfig,
   descriptorFromEvent,
   descriptorNotation,
@@ -57,6 +65,10 @@ const {
   normalizeShortcutText,
   normalizeSettingsValues,
   formatShortcut,
+  generateMorzLuaConfig,
+  capitalizeFirstLetter,
+  shortcutEditorLines,
+  validateShortcutLine,
 } = plugin.__test;
 
 test("msgpack round-trips Neovim RPC values", () => {
@@ -78,6 +90,7 @@ test("msgpack round-trips Neovim RPC values", () => {
     "hello",
     "你好",
     "🙂",
+    "长文本".repeat(200),
     [1, "a", true, null],
     { a: 1, b: "x", c: [true, null] },
     { __nvimType: "Buffer", id: 7 },
@@ -115,9 +128,34 @@ test("line and UTF-16/byte position helpers round-trip CJK and emoji", () => {
   assert.deepEqual(lines, ["abc", "你好🙂", "last"]);
   assert.equal(lineStartOffset(lines, 0), 0);
   assert.equal(lineStartOffset(lines, 1), 4);
+  assert.equal(utf8ByteLength("abc"), 3);
+  assert.equal(utf8ByteLength("你好"), 6);
+  assert.equal(utf8ByteLength("🙂"), 4);
+  const fakeDoc = {
+    length: text.length,
+    lineAt(offset) {
+      let start = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const end = start + lines[i].length;
+        if (offset <= end || i === lines.length - 1) {
+          return { number: i + 1, from: start, text: lines[i] };
+        }
+        start = end + 1;
+      }
+      return { number: 1, from: 0, text: lines[0] };
+    },
+    sliceString(from, to) {
+      return text.slice(from, to);
+    },
+  };
   for (const offset of [0, 2, 4, 6, 8, 9, 13, text.length]) {
     const [line, byteColumn] = offsetToLineByte(text, offset);
     assert.equal(lineByteToOffset(lines, line, byteColumn), offset, `offset ${offset}`);
+    assert.deepEqual(
+      docLineByteAt(fakeDoc, offset),
+      [line, byteColumn],
+      `doc offset ${offset}`,
+    );
   }
 });
 
@@ -206,7 +244,7 @@ test("Neovim notation parses modes, defaults and conflicts", () => {
   };
   buildShortcutConfig(state);
   assert.match(state.shortcutConfigError, /conflict: <C-s>/);
-  assert.equal(state.neovimShortcuts.length, 1);
+  assert.equal(state.shortcutConfig.whitelist.length, 1);
   assert.equal(isWhitelistedShortcut(state, { key: "s", ctrlKey: true }, "i", "insert"), true);
   assert.equal(isBlacklistedShortcut(state, { key: "s", ctrlKey: true }, "i", "insert"), true);
   assert.equal(isConflictingShortcut(state, { key: "s", ctrlKey: true }, "i", "insert"), true);
@@ -229,9 +267,103 @@ test("Neovim notation parses modes, defaults and conflicts", () => {
 
   const withDefaults = { settings: { sendToNeovimKeys: "", keepInMorzKeys: "" } };
   buildShortcutConfig(withDefaults);
-  assert.equal(isWhitelistedShortcut(withDefaults, { key: "z", ctrlKey: true }, "n", "normal"), true);
-  assert.equal(isWhitelistedShortcut(withDefaults, { key: "y", ctrlKey: true }, "i", "insert"), true);
+  assert.equal(isWhitelistedShortcut(withDefaults, { key: "z", ctrlKey: true }, "n", "normal"), false);
+  assert.equal(isWhitelistedShortcut(withDefaults, { key: "y", ctrlKey: true }, "i", "insert"), false);
+  assert.equal(withDefaults.shortcutConfig.whitelist.length, 0);
   assert.equal(isBlacklistedShortcut(withDefaults, { key: "F4", altKey: true }, "i", "insert"), true);
+});
+
+test("blacklist keeps only shortcuts and ignores plain keys", () => {
+  assert.equal(isShortcutDescriptor(descriptorFromEvent({ key: "x" })), false);
+  assert.equal(isShortcutDescriptor(descriptorFromEvent({ key: "s", ctrlKey: true })), true);
+  assert.equal(isShortcutDescriptor(descriptorFromEvent({ key: "F1" })), true);
+  assert.equal(isShortcutDescriptor(descriptorFromEvent({ key: "Tab", shiftKey: true })), true);
+  assert.equal(isShortcutDescriptor(descriptorFromEvent({ key: "X", shiftKey: true })), false);
+
+  const parsed = parseKeyList("x\n<C-s>\n<F1>\n<S-Tab>\n<S-x>", ["<A-f4>"], "blacklist");
+  assert.equal(parsed.errors.length, 0);
+  assert.deepEqual(
+    parsed.entries.map((entry) => entry.notation),
+    ["<C-s>", "<F1>", "<S-Tab>", "<A-F4>"],
+  );
+
+  const state = { settings: { sendToNeovimKeys: "", keepInMorzKeys: "x\n<C-s>" } };
+  buildShortcutConfig(state);
+  assert.equal(isBlacklistedShortcut(state, { key: "x" }, "n", "normal"), false);
+  assert.equal(isBlacklistedShortcut(state, { key: "s", ctrlKey: true }, "n", "normal"), true);
+  assert.equal(isBlacklistedShortcut(state, { key: "F4", altKey: true }, "n", "normal"), true);
+});
+
+test("tools mapping generator builds Lua configs for mappings and commands", () => {
+  const command = { id: "view.splitRight", name: "Split right" };
+  assert.equal(
+    generateMorzLuaConfig("mapping", "<leader>p", command),
+    'vim.keymap.set("n", "<leader>p", "<Cmd>Morz command view.splitRight<CR>", { desc = "Split right" })',
+  );
+  assert.equal(
+    generateMorzLuaConfig("command", "myCmd", command),
+    'vim.api.nvim_create_user_command("MyCmd", function()\n  morz_command("view.splitRight")\nend, { desc = "Split right" })',
+  );
+  assert.equal(generateMorzLuaConfig("mapping", "", command), "");
+  assert.equal(generateMorzLuaConfig("command", "foo", null), "");
+  assert.equal(capitalizeFirstLetter("myCmd"), "MyCmd");
+  assert.equal(capitalizeFirstLetter("  myCmd"), "  MyCmd");
+});
+
+test("tools shortcut editor validates syntax and supported shortcuts", () => {
+  assert.equal(validateShortcutLine("w", 1, "whitelist").error, "unsupported");
+  assert.equal(validateShortcutLine("<S-x>", 1, "blacklist").error, "unsupported");
+  assert.equal(validateShortcutLine("<C-s>", 1, "blacklist").valid, true);
+  assert.equal(validateShortcutLine("<F1>", 1, "whitelist").valid, true);
+  assert.equal(validateShortcutLine("n:<S-Tab>", 1, "blacklist").valid, true);
+  assert.equal(validateShortcutLine("<bad", 1, "whitelist").error, "syntax");
+  assert.deepEqual(shortcutEditorLines("w\n\n <C-s> "), ["w", "<C-s>"]);
+});
+
+test("host undo/redo shortcuts are resolved from Morz command bindings", () => {
+  const undo = { key: "z", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false };
+  const redo = { key: "y", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false };
+  const find = { key: "f", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false };
+  const commands = [
+    { id: "edit.undo", shortcuts: ["Mod-z"] },
+    { id: "edit.redo", shortcuts: ["Mod-y"] },
+    { id: "edit.find", shortcuts: ["Mod-f"] },
+  ];
+  const nonMac = hostUndoRedoShortcutsFromCommands(commands, false);
+  assert.ok(nonMac.has(hostShortcutIdFromEvent(undo)));
+  assert.ok(nonMac.has(hostShortcutIdFromEvent(redo)));
+  assert.equal(nonMac.has(hostShortcutIdFromEvent(find)), false);
+
+  const macUndo = { key: "z", ctrlKey: false, shiftKey: false, altKey: false, metaKey: true };
+  const macRedo = { key: "Z", ctrlKey: false, shiftKey: true, altKey: false, metaKey: true };
+  const macCommands = [
+    { id: "edit.undo", shortcuts: ["Mod-z"] },
+    { id: "edit.redo", shortcuts: ["Mod-Shift-z"] },
+  ];
+  const mac = hostUndoRedoShortcutsFromCommands(macCommands, true);
+  assert.ok(mac.has(hostShortcutIdFromEvent(macUndo)));
+  assert.ok(mac.has(hostShortcutIdFromEvent(macRedo)));
+  assert.equal(mac.has(hostShortcutIdFromEvent(redo)), false);
+
+  const custom = hostUndoRedoShortcutsFromCommands(
+    [
+      { id: "edit.undo", shortcuts: ["Ctrl-Alt-u"] },
+      { id: "edit.redo", shortcuts: [] },
+    ],
+    false,
+  );
+  assert.ok(
+    custom.has(
+      hostShortcutIdFromEvent({ key: "u", ctrlKey: true, altKey: true, shiftKey: false, metaKey: false }),
+    ),
+  );
+  assert.equal(custom.size, 1);
+
+  assert.equal(hostUndoRedoShortcutsFromCommands([{ id: "other", shortcuts: [] }], false), null);
+  assert.ok(defaultHostUndoRedoShortcuts(false).has(hostShortcutIdFromEvent(undo)));
+  assert.ok(defaultHostUndoRedoShortcuts(false).has(hostShortcutIdFromEvent(redo)));
+  assert.ok(defaultHostUndoRedoShortcuts(true).has(hostShortcutIdFromEvent(macRedo)));
+  assert.equal(parseHostShortcut("Mod-Shift-z", false), hostShortcutIdFromEvent({ key: "z", ctrlKey: true, shiftKey: true }));
 });
 
 test("shortcut settings migrate JSON to notation and force always-on options", () => {
@@ -246,18 +378,12 @@ test("shortcut settings migrate JSON to notation and force always-on options", (
 
   const settings = {
     sendToNeovimKeys: "[]",
-    keepInMorzKeys: "",
-    flashLabels: false,
-    cmdlinePalette: false,
-    cmdlineCompletion: false,
+    keepInMorzKeys: '[{"key":"r","ctrlKey":true}]',
   };
   const patch = normalizeSettingsValues(settings);
   assert.equal(settings.sendToNeovimKeys, "");
-  assert.equal(settings.flashLabels, true);
-  assert.equal(settings.cmdlinePalette, true);
-  assert.equal(settings.cmdlineCompletion, true);
-  assert.equal(patch.sendToNeovimKeys, "");
-  assert.equal(patch.flashLabels, true);
+  assert.equal(settings.keepInMorzKeys, "<C-r>");
+  assert.deepEqual(patch, { sendToNeovimKeys: "", keepInMorzKeys: "<C-r>" });
 });
 
 test("KeyboardEvent to Neovim key notation", () => {
@@ -672,6 +798,35 @@ test("RPC stream records sequence gaps and exit reasons", () => {
   assert.equal(rpc.streamInfo().exit.reason, "output_limit");
 });
 
+test("dispose closes RPC and starts one kill without waiting", () => {
+  const calls = [];
+  let releaseKill;
+  const killResult = new Promise((resolve) => {
+    releaseKill = resolve;
+  });
+  const rpc = {
+    dispose: () => calls.push("rpc.dispose"),
+    request: () => {
+      calls.push("rpc.request");
+      return Promise.resolve();
+    },
+  };
+  const proc = {
+    end: () => {
+      calls.push("end");
+      return Promise.resolve();
+    },
+    kill: () => {
+      calls.push("kill");
+      return killResult;
+    },
+  };
+  assert.equal(disposeRpcAndProcess(rpc, proc), undefined);
+  assert.deepEqual(calls, ["rpc.dispose", "kill"]);
+  assert.doesNotThrow(() => disposeRpcAndProcess(null, null));
+  releaseKill();
+});
+
 test("event bridge Lua targets the session channel and cursor/mode autocmds", () => {
   const lua = plugin.__test.buildEventBridgeLua(42);
   assert.match(lua, /local channel = 42/);
@@ -680,4 +835,12 @@ test("event bridge Lua targets the session channel and cursor/mode autocmds", ()
   assert.match(lua, /"CursorMovedI"/);
   assert.match(lua, /"ModeChanged"/);
   assert.match(lua, /nvim_win_get_cursor/);
+  assert.match(lua, /_G\.morz_command/);
+  assert.match(lua, /_G\.morz_command_ids/);
+  assert.match(lua, /"Morz"/);
+  assert.match(lua, /vim\.rpcnotify\(channel, "morz_command", id\)/);
+  assert.match(lua, /morz_command_palette/);
+  assert.match(lua, /complete = morz_complete/);
+  assert.match(lua, /return \{ expected \}/);
+  assert.ok(lua.includes('args:match("^(%S+)%s+(.*)$")'));
 });

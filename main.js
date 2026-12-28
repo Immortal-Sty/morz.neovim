@@ -9,26 +9,22 @@
  * source-mode isolation. See docs/PLUGIN-TOOLS-CONTRACT.md.
  */
 
-const PLUGIN_ID = "morz-neovim";
+const PLUGIN_ID = "morz.neovim";
 const TOOL_ID = "neovim";
-const STYLE_ID = "morz-neovim-style";
-const PANEL_ID = "diagnostics";
+const STYLE_ID = "morz.neovim-style";
+const TOOLS_PANEL_ID = "tools";
 
 const DEFAULTS = {
   enabled: true,
   sendToNeovimKeys: "",
   keepInMorzKeys: "",
-  neovimOwnsInsertKeys: true,
   rpcQueueTimeout: 10000,
   extraArgs: "",
   forceCodeFont: true,
   showStatus: true,
   followGuicursor: true,
-  relativeLineNumbers: true,
-  flashLabels: true,
-  cmdlinePalette: true,
-  cmdlineCompletion: true,
-  showNeovimMessages: true,
+  relativeLineNumbers: false,
+  showNeovimMessages: false,
   cursorNormal: "block",
   cursorInsert: "bar",
   cursorVisual: "block",
@@ -36,8 +32,6 @@ const DEFAULTS = {
   cursorReplace: "underline",
   cursorCmdline: "bar",
 };
-
-const FORCED_SETTINGS = ["flashLabels", "cmdlinePalette", "cmdlineCompletion"];
 
 const CURSOR_SETTINGS = {
   normal: "cursorNormal",
@@ -47,6 +41,13 @@ const CURSOR_SETTINGS = {
   replace: "cursorReplace",
   cmdline: "cursorCmdline",
 };
+
+function morzHostVersion() {
+  const build = typeof globalThis !== "undefined" ? globalThis.__BUILD__ : undefined;
+  if (typeof build !== "string") return "";
+  const version = build.trim().split(/\s+/)[0] || "";
+  return version.replace(/^v/i, "");
+}
 
 const CURSOR_STYLES = [
   "block",
@@ -347,11 +348,56 @@ function splitLines(text) {
   return String(text ?? "").split("\n");
 }
 
+// UTF-8 byte length without allocating an encoded buffer. Used by every cursor
+// and incremental patch conversion.
+function utf8ByteLength(text) {
+  let bytes = 0;
+  const value = String(text || "");
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+const lineOffsetsCache = new WeakMap();
+
+// Cached start offsets for a line array. Lines arrays are treated as immutable
+// (edits create a new array), so the cache cannot go stale.
+function lineOffsetsFor(lines) {
+  if (!Array.isArray(lines)) return [0];
+  let offsets = lineOffsetsCache.get(lines);
+  if (offsets && offsets.length === lines.length + 1) return offsets;
+  offsets = new Array(lines.length + 1);
+  let total = 0;
+  for (let i = 0; i < lines.length; i++) {
+    offsets[i] = total;
+    total += (lines[i] || "").length + 1;
+  }
+  offsets[lines.length] = total;
+  lineOffsetsCache.set(lines, offsets);
+  return offsets;
+}
+
 function lineStartOffset(lines, lineIndex) {
-  const line = Math.max(0, Math.min(lineIndex, lines.length));
-  let offset = 0;
-  for (let i = 0; i < line; i++) offset += lines[i].length + 1;
-  return offset;
+  const safe = Array.isArray(lines) ? lines : [];
+  const raw = Number(lineIndex);
+  const index = Number.isFinite(raw)
+    ? Math.max(0, Math.min(Math.trunc(raw), safe.length))
+    : 0;
+  return lineOffsetsFor(safe)[index];
 }
 
 function previousCodePointOffset(doc, offset) {
@@ -366,8 +412,9 @@ function previousCodePointOffset(doc, offset) {
 }
 
 function offsetToLineByte(text, offset) {
-  const lines = splitLines(text);
-  const target = Math.max(0, Math.min(offset, text.length));
+  const value = String(text ?? "");
+  const lines = splitLines(value);
+  const target = Math.max(0, Math.min(offset, value.length));
   let line = 0;
   let start = 0;
   while (line < lines.length - 1 && start + lines[line].length + 1 <= target) {
@@ -375,24 +422,47 @@ function offsetToLineByte(text, offset) {
     line++;
   }
   const ch = Math.max(0, Math.min(target - start, lines[line].length));
-  return [line, textEncoder.encode(lines[line].slice(0, ch)).length];
+  return [line, utf8ByteLength(lines[line].slice(0, ch))];
 }
 
 function lineByteToOffset(lines, lineIndex, byteColumn) {
-  const line = Math.max(0, Math.min(lineIndex, lines.length - 1));
-  let offset = 0;
-  for (let i = 0; i < line; i++) offset += lines[i].length + 1;
-  const text = lines[line] || "";
+  const safe = Array.isArray(lines) && lines.length ? lines : [""];
+  const index = Math.max(0, Math.min(Math.trunc(Number(lineIndex) || 0), safe.length - 1));
+  let offset = lineOffsetsFor(safe)[index];
+  const text = safe[index] || "";
   let bytes = 0;
   let ch = 0;
-  for (const char of text) {
-    if (bytes >= byteColumn) break;
-    const size = textEncoder.encode(char).length;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.codePointAt(i);
+    const width = code > 0xffff ? 2 : 1;
+    const size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
     if (bytes + size > byteColumn) break;
     bytes += size;
-    ch += char.length;
+    ch += width;
+    if (width === 2) i++;
   }
   return offset + ch;
+}
+
+// CodeMirror Text -> [zero-based line, byte column] without materialising the
+// whole document. Falls back to splitLines for minimal fake docs in tests.
+function docLineByteAt(doc, offset) {
+  const length = doc && Number.isFinite(doc.length) ? doc.length : 0;
+  const head = Math.max(0, Math.min(Number(offset) || 0, length));
+  if (doc && typeof doc.lineAt === "function") {
+    const line = doc.lineAt(head);
+    const start = Number.isFinite(line.from) ? line.from : 0;
+    const text =
+      typeof line.text === "string"
+        ? line.text
+        : typeof doc.sliceString === "function"
+          ? doc.sliceString(start, Math.max(start, head))
+          : "";
+    const ch = Math.max(0, Math.min(head - start, text.length));
+    return [Math.max(0, (line.number || 1) - 1), utf8ByteLength(text.slice(0, ch))];
+  }
+  const text = doc && typeof doc.toString === "function" ? doc.toString() : "";
+  return offsetToLineByte(text, head);
 }
 
 function visualSelectionOffsets(lines, mode, headLine, headByte, visual) {
@@ -522,37 +592,60 @@ function arraysEqual(a, b) {
 }
 
 function linesLength(lines) {
-  if (!lines || lines.length === 0) return 0;
-  let total = lines.length - 1;
-  for (const line of lines) total += line.length;
-  return total;
+  if (!Array.isArray(lines) || lines.length === 0) return 0;
+  return lineOffsetsFor(lines)[lines.length] - 1;
+}
+
+function lineIndexAtOffset(lines, offset) {
+  if (!Array.isArray(lines) || lines.length === 0) return [0, 0];
+  const offsets = lineOffsetsFor(lines);
+  const total = offsets[lines.length] - 1;
+  const target = Math.max(0, Math.min(Number(offset) || 0, total));
+  let lo = 0;
+  let hi = lines.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (offsets[mid] <= target) lo = mid;
+    else hi = mid - 1;
+  }
+  const text = lines[lo] || "";
+  return [lo, Math.max(0, Math.min(target - offsets[lo], text.length))];
 }
 
 // UTF-16 offset -> [line, byteColumn] using an existing line array, so hot paths
 // (every incremental edit) do not re-split the whole document.
 function linesOffsetToLineByte(lines, offset) {
-  let remaining = Math.max(0, offset);
-  let line = 0;
-  while (line < lines.length - 1) {
-    const width = (lines[line] || "").length + 1;
-    if (remaining < width) break;
-    remaining -= width;
-    line++;
-  }
+  if (!Array.isArray(lines) || lines.length === 0) return [0, 0];
+  const [line, ch] = lineIndexAtOffset(lines, offset);
   const text = lines[line] || "";
-  const ch = Math.max(0, Math.min(remaining, text.length));
-  return [line, textEncoder.encode(text.slice(0, ch)).length];
+  return [line, utf8ByteLength(text.slice(0, ch))];
 }
 
 // Apply CodeMirror change descriptors (pre-change offsets, ascending) to a line
-// array. Reverse order keeps earlier offsets valid.
+// array. Works on the line array directly instead of joining/splitting the whole
+// document, and applies from the end so earlier offsets stay valid.
 function applyChangesToLines(lines, changes) {
-  let text = lines.join("\n");
+  const result = Array.isArray(lines) ? lines.slice() : [""];
   for (let i = changes.length - 1; i >= 0; i--) {
     const change = changes[i];
-    text = text.slice(0, change.from) + (change.insert || "") + text.slice(change.to);
+    const [startLine, startCh] = lineIndexAtOffset(result, change.from);
+    const [endLine, endCh] = lineIndexAtOffset(result, change.to);
+    const before = (result[startLine] || "").slice(0, startCh);
+    const after = (result[endLine] || "").slice(endCh);
+    const inserted = splitLines(change.insert || "");
+    let replacement;
+    if (inserted.length === 1) {
+      replacement = [before + inserted[0] + after];
+    } else {
+      replacement = [
+        before + inserted[0],
+        ...inserted.slice(1, -1),
+        inserted[inserted.length - 1] + after,
+      ];
+    }
+    result.splice(startLine, endLine - startLine + 1, ...replacement);
   }
-  return splitLines(text);
+  return result;
 }
 
 // Map CodeMirror changes to nvim_buf_set_text arguments, top-down order.
@@ -866,7 +959,6 @@ function eventSignature(event) {
   return shortcutSignature(shortcutEntryFromEvent(event));
 }
 
-const DEFAULT_WHITELIST_LINES = ["<C-z>", "<C-y>"];
 const DEFAULT_BLACKLIST_LINES = ["<A-f4>"];
 const MODE_TOKENS = new Set(["n", "i", "v", "V", "s", "o", "R"]);
 const MODE_PREFIX_RE = /^([A-Za-z](?:\s*,\s*[A-Za-z])*)\s*:\s*(.*)$/;
@@ -1026,6 +1118,120 @@ function descriptorFromEvent(event) {
   return descriptor;
 }
 
+function isMacPlatform() {
+  try {
+    if (typeof navigator === "undefined") return false;
+    const platform =
+      (navigator.userAgentData && navigator.userAgentData.platform) ||
+      navigator.platform ||
+      navigator.userAgent ||
+      "";
+    return /mac|iphone|ipad|ipod/i.test(String(platform));
+  } catch {
+    return false;
+  }
+}
+
+function normalizeHostShortcutKey(key) {
+  const raw = String(key || "");
+  if (!raw) return "";
+  if ([...raw].length === 1) return raw.toLowerCase();
+  const lower = raw.toLowerCase();
+  const aliases = {
+    space: " ",
+    spacebar: " ",
+    esc: "escape",
+    return: "enter",
+    del: "delete",
+    ins: "insert",
+    up: "arrowup",
+    down: "arrowdown",
+    left: "arrowleft",
+    right: "arrowright",
+    pgup: "pageup",
+    pgdn: "pagedown",
+  };
+  return aliases[lower] || lower;
+}
+
+function hostShortcutId(descriptor) {
+  return [
+    descriptor.ctrl ? 1 : 0,
+    descriptor.shift ? 1 : 0,
+    descriptor.alt ? 1 : 0,
+    descriptor.meta ? 1 : 0,
+    normalizeHostShortcutKey(descriptor.key),
+  ].join("\u0000");
+}
+
+function parseHostShortcut(text, isMac) {
+  const raw = String(text || "").trim();
+  if (!raw) return "";
+  let rest = raw;
+  const mods = { ctrl: false, shift: false, alt: false, meta: false };
+  while (true) {
+    const index = rest.indexOf("-");
+    if (index <= 0) break;
+    const token = rest.slice(0, index).trim().toLowerCase();
+    if (token === "mod") {
+      if (isMac) mods.meta = true;
+      else mods.ctrl = true;
+    } else if (token === "ctrl" || token === "control") {
+      mods.ctrl = true;
+    } else if (token === "shift") {
+      mods.shift = true;
+    } else if (token === "alt" || token === "option") {
+      mods.alt = true;
+    } else if (
+      token === "meta" ||
+      token === "cmd" ||
+      token === "command" ||
+      token === "super"
+    ) {
+      mods.meta = true;
+    } else {
+      break;
+    }
+    rest = rest.slice(index + 1);
+  }
+  const key = normalizeHostShortcutKey(rest);
+  if (!key) return "";
+  return hostShortcutId({ ...mods, key });
+}
+
+function hostShortcutIdFromEvent(event) {
+  const descriptor = descriptorFromEvent(event);
+  if (!descriptor) return "";
+  return hostShortcutId(descriptor);
+}
+
+const HOST_UNDO_REDO_COMMAND_IDS = new Set(["edit.undo", "edit.redo"]);
+
+function hostUndoRedoShortcutsFromCommands(commands, isMac) {
+  if (!Array.isArray(commands)) return null;
+  const shortcuts = new Set();
+  let found = false;
+  for (const command of commands) {
+    if (!command || !HOST_UNDO_REDO_COMMAND_IDS.has(command.id)) continue;
+    found = true;
+    for (const shortcut of command.shortcuts || []) {
+      const id = parseHostShortcut(shortcut, isMac);
+      if (id) shortcuts.add(id);
+    }
+  }
+  return found ? shortcuts : null;
+}
+
+function defaultHostUndoRedoShortcuts(isMac) {
+  const lines = isMac ? ["Mod-z", "Mod-Shift-z"] : ["Mod-z", "Mod-y"];
+  const shortcuts = new Set();
+  for (const line of lines) {
+    const id = parseHostShortcut(line, isMac);
+    if (id) shortcuts.add(id);
+  }
+  return shortcuts;
+}
+
 function descriptorFromEntry(entry) {
   return descriptorFromEvent({
     key: entry.key,
@@ -1034,6 +1240,16 @@ function descriptorFromEntry(entry) {
     altKey: !!entry.altKey,
     metaKey: !!entry.metaKey,
   });
+}
+
+// The blacklist only keeps shortcuts that belong to Morz; plain typing keys
+// such as "x" are not shortcuts and are ignored.
+function isShortcutDescriptor(descriptor) {
+  if (!descriptor) return false;
+  if (descriptor.ctrl || descriptor.alt || descriptor.meta) return true;
+  const key = String(descriptor.key || "");
+  if (/^F(?:[1-9]|1[0-9]|2[0-4])$/i.test(key)) return true;
+  return !!descriptor.shift && [...key].length > 1;
 }
 
 function parseKeyText(value) {
@@ -1141,7 +1357,7 @@ function notifyShortcutConfig(ctx, state, force = false) {
   if (!force && text === state.lastShortcutConfigError) return;
   state.lastShortcutConfigError = text;
   try {
-    console.warn(`[morz-neovim] shortcut config: ${text}`);
+    console.warn(`[morz.neovim] shortcut config: ${text}`);
   } catch {
     // Console output is best-effort.
   }
@@ -1221,20 +1437,23 @@ function modeMatches(modes, rawMode, coarseMode) {
 function parseKeyList(value, defaults, source) {
   const entries = [];
   const errors = [];
+  const allowed = (entry) =>
+    source !== "blacklist" || isShortcutDescriptor(entry.descriptor);
   const addLegacy = (item) => {
     const descriptor = descriptorFromEntry(item || {});
     if (!descriptor) {
       errors.push(`invalid legacy shortcut entry: ${JSON.stringify(item)}`);
       return;
     }
-    entries.push({
+    const entry = {
       modes: null,
       descriptor,
       id: descriptorId(descriptor),
       notation: descriptorNotation(descriptor),
       line: 0,
       source,
-    });
+    };
+    if (allowed(entry)) entries.push(entry);
   };
   if (Array.isArray(value)) {
     for (const item of value) addLegacy(item);
@@ -1249,7 +1468,7 @@ function parseKeyList(value, defaults, source) {
         const parsed = parseKeyLine(line, index + 1, source);
         if (!parsed) return;
         if (parsed.error) errors.push(parsed.error);
-        else entries.push(parsed.entry);
+        else if (allowed(parsed.entry)) entries.push(parsed.entry);
       });
     }
   }
@@ -1257,7 +1476,9 @@ function parseKeyList(value, defaults, source) {
     const parsed = parseKeyLine(line, "default", "default");
     if (!parsed) continue;
     if (parsed.error) errors.push(parsed.error);
-    else entries.push(parsed.entry);
+    else if (source !== "blacklist" || isShortcutDescriptor(parsed.entry.descriptor)) {
+      entries.push(parsed.entry);
+    }
   }
   const seen = new Set();
   const unique = [];
@@ -1271,7 +1492,7 @@ function parseKeyList(value, defaults, source) {
 }
 
 function buildShortcutConfig(state) {
-  const white = parseKeyList(state.settings.sendToNeovimKeys, DEFAULT_WHITELIST_LINES, "whitelist");
+  const white = parseKeyList(state.settings.sendToNeovimKeys, [], "whitelist");
   const black = parseKeyList(state.settings.keepInMorzKeys, DEFAULT_BLACKLIST_LINES, "blacklist");
   const errors = [...white.errors, ...black.errors];
   const whitelistById = new Map();
@@ -1313,7 +1534,6 @@ function buildShortcutConfig(state) {
     conflictModes,
     errors,
   };
-  state.neovimShortcuts = white.entries.filter((entry) => entry.source !== "default");
   state.shortcutConfigError = errors.join("\n");
   return state.shortcutConfig;
 }
@@ -1345,12 +1565,6 @@ function normalizeShortcutText(value) {
 
 function normalizeSettingsValues(settings) {
   const patch = {};
-  for (const key of FORCED_SETTINGS) {
-    if (settings[key] !== true) {
-      settings[key] = true;
-      patch[key] = true;
-    }
-  }
   for (const key of ["sendToNeovimKeys", "keepInMorzKeys"]) {
     const next = normalizeShortcutText(settings[key]);
     if (next !== settings[key]) {
@@ -1387,11 +1601,6 @@ function isConflictingShortcut(state, event, rawMode, coarseMode) {
   if (modes === undefined) return false;
   if (modes === null) return true;
   return modeMatches(modes, rawMode, coarseMode);
-}
-
-function formatKeyEntry(entry) {
-  const prefix = entry.modes && entry.modes.length ? `${entry.modes.join(",")}:` : "";
-  return `${prefix}${entry.notation || descriptorNotation(entry.descriptor || entry)}`;
 }
 
 function formatShortcut(entry) {
@@ -1438,6 +1647,10 @@ let windowFocused =
     ? true
     : document.hasFocus();
 
+// Keydown events already checked by the window-capture shortcut layer, so the
+// contentDOM layer does not parse descriptors and test the lists twice.
+const globalCheckedKeyEvents = new WeakSet();
+
 // The overlay caret only blinks while its editor owns focus. It stays solid when
 // the user moves to another pane, a settings dialog, or another window, which is
 // how native editors behave.
@@ -1460,25 +1673,41 @@ function caretShouldBlink(view) {
 // ---------------------------------------------------------------------------
 
 class ByteWriter {
-  constructor() {
-    this.bytes = [];
+  constructor(initial = 256) {
+    this.buffer = new Uint8Array(initial);
+    this.length = 0;
+  }
+  ensure(extra) {
+    const needed = this.length + extra;
+    if (needed <= this.buffer.length) return;
+    let size = this.buffer.length || 256;
+    while (size < needed) size *= 2;
+    const next = new Uint8Array(size);
+    next.set(this.buffer);
+    this.buffer = next;
   }
   u8(value) {
-    this.bytes.push(value & 0xff);
+    this.ensure(1);
+    this.buffer[this.length++] = value & 0xff;
   }
   u16(value) {
-    this.u8(value >>> 8);
-    this.u8(value);
+    this.ensure(2);
+    this.buffer[this.length++] = (value >>> 8) & 0xff;
+    this.buffer[this.length++] = value & 0xff;
   }
   u32(value) {
-    this.u8(value >>> 24);
-    this.u8(value >>> 16);
-    this.u8(value >>> 8);
-    this.u8(value);
+    this.ensure(4);
+    this.buffer[this.length++] = (value >>> 24) & 0xff;
+    this.buffer[this.length++] = (value >>> 16) & 0xff;
+    this.buffer[this.length++] = (value >>> 8) & 0xff;
+    this.buffer[this.length++] = value & 0xff;
   }
   u64(value) {
     let big = typeof value === "bigint" ? value : BigInt(value);
-    for (let shift = 56n; shift >= 0n; shift -= 8n) this.u8(Number((big >> shift) & 0xffn));
+    this.ensure(8);
+    for (let shift = 56n; shift >= 0n; shift -= 8n) {
+      this.buffer[this.length++] = Number((big >> shift) & 0xffn);
+    }
   }
   i64(value) {
     let big = typeof value === "bigint" ? value : BigInt(value);
@@ -1486,12 +1715,19 @@ class ByteWriter {
     this.u64(big);
   }
   raw(values) {
-    for (const value of values) this.bytes.push(value & 0xff);
+    if (!values || values.length === 0) return;
+    this.ensure(values.length);
+    this.buffer.set(values, this.length);
+    this.length += values.length;
   }
   result() {
-    return Uint8Array.from(this.bytes);
+    return this.buffer.subarray(0, this.length);
   }
 }
+
+const float64Buffer = new ArrayBuffer(8);
+const float64View = new DataView(float64Buffer);
+const float64Bytes = new Uint8Array(float64Buffer);
 
 function writeString(writer, value) {
   const bytes = textEncoder.encode(String(value));
@@ -1594,9 +1830,8 @@ function encodeValue(writer, value) {
       return;
     }
     writer.u8(0xcb);
-    const buffer = new ArrayBuffer(8);
-    new DataView(buffer).setFloat64(0, value, false);
-    writer.raw(new Uint8Array(buffer));
+    float64View.setFloat64(0, value, false);
+    writer.raw(float64Bytes);
     return;
   }
   if (typeof value === "string") {
@@ -2047,6 +2282,24 @@ class RpcClient {
   }
 }
 
+// Close the RPC channel and initiate process teardown without waiting. The host
+// revokes every tool process owned by the plugin during context disposal, so a
+// graceful `qa!` round-trip or an awaited `end()` only adds latency and can hang
+// when the child has already exited.
+function disposeRpcAndProcess(rpc, proc) {
+  try {
+    rpc?.dispose();
+  } catch {
+    // RPC may already be closed.
+  }
+  try {
+    const killing = proc?.kill?.();
+    if (killing && typeof killing.catch === "function") killing.catch(() => {});
+  } catch {
+    // The process may already be gone; the host revokes it as well.
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Tool launcher
 // ---------------------------------------------------------------------------
@@ -2082,6 +2335,58 @@ function createToolLauncher(ctx) {
 function buildEventBridgeLua(channel) {
   return `
 local channel = ${Number(channel)}
+_G.morz_command_ids = _G.morz_command_ids or {}
+_G.morz_command = function(id)
+  if type(id) ~= "string" or id == "" then return false end
+  vim.rpcnotify(channel, "morz_command", id)
+  return true
+end
+local function morz_complete(arg_lead, cmd_line, cursor_pos)
+  local line = tostring(cmd_line or "")
+  local before = line:sub(1, cursor_pos or #line)
+  local args = before:match("^%s*:?%s*Morz%s+(.*)$")
+  if not args then
+    return {}
+  end
+  local lead = tostring(arg_lead or "")
+  local subcmd, rest = args:match("^(%S+)%s+(.*)$")
+  if not subcmd then
+    local expected = "command"
+    if expected:sub(1, #lead) == lead then
+      return { expected }
+    end
+    return {}
+  end
+  if subcmd ~= "command" or rest:match("%s") then
+    return {}
+  end
+  local out = {}
+  for _, id in ipairs(_G.morz_command_ids or {}) do
+    if id:sub(1, #lead) == lead then
+      out[#out + 1] = id
+    end
+  end
+  return out
+end
+pcall(vim.api.nvim_create_user_command, "Morz", function(opts)
+  local words = {}
+  for word in tostring(opts.args or ""):gmatch("%S+") do
+    words[#words + 1] = word
+  end
+  if words[1] ~= "command" then
+    vim.rpcnotify(channel, "morz_command_usage")
+    return
+  end
+  if #words == 1 then
+    vim.rpcnotify(channel, "morz_command_palette")
+    return
+  end
+  vim.rpcnotify(channel, "morz_command", table.concat(words, " ", 2))
+end, {
+  nargs = "*",
+  desc = "Run a Morz application command or open the Morz command palette",
+  complete = morz_complete,
+})
 local group = vim.api.nvim_create_augroup("MorzNeovim", { clear = true })
 local function emit(name)
   local ok, mode = pcall(vim.api.nvim_get_mode)
@@ -2126,13 +2431,58 @@ end
 return true
 `;
 
+const NEOVIM_INSERT_UNDOJOIN_LUA = `
+local function morz_join_insert_undo()
+  local mode = vim.api.nvim_get_mode().mode or ""
+  if mode:sub(1, 1) ~= "i" then return false end
+  local ok, tree = pcall(vim.fn.undotree)
+  if not ok or type(tree) ~= "table" or tree.synced ~= 0 then return false end
+  pcall(vim.cmd, "undojoin")
+  return true
+end
+`;
+
 const NEOVIM_SET_TEXT_LUA = `
-local buf, patches, join = ...
-if join then pcall(vim.cmd, 'undojoin') end
+${NEOVIM_INSERT_UNDOJOIN_LUA}
+local buf, patches, cursor = ...
+morz_join_insert_undo()
 for _, p in ipairs(patches) do
   vim.api.nvim_buf_set_text(buf, p[1], p[2], p[3], p[4], p[5])
 end
+if cursor then pcall(vim.api.nvim_win_set_cursor, 0, cursor) end
 return true
+`;
+
+const NEOVIM_SET_LINES_LUA = `
+${NEOVIM_INSERT_UNDOJOIN_LUA}
+local buf, first, last, strict, lines, cursor = ...
+morz_join_insert_undo()
+vim.api.nvim_buf_set_lines(buf, first, last, strict, lines)
+if cursor then pcall(vim.api.nvim_win_set_cursor, 0, cursor) end
+return true
+`;
+
+const NEOVIM_CLEAR_UNDO_LUA = `
+local buf = ...
+local ok, previous = pcall(vim.api.nvim_buf_get_option, buf, "undolevels")
+if not ok then return false end
+local ok1 = pcall(vim.api.nvim_buf_set_option, buf, "undolevels", -1)
+local ok2 = pcall(vim.api.nvim_buf_set_lines, buf, 0, 0, false, {})
+local ok3 = pcall(vim.api.nvim_buf_set_option, buf, "undolevels", previous)
+return ok1 and ok2 and ok3
+`;
+
+const NEOVIM_CREATE_BUFFER_LUA = `
+local lines = ...
+local buf = vim.api.nvim_create_buf(true, false)
+vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+local ok, previous = pcall(vim.api.nvim_buf_get_option, buf, "undolevels")
+if ok then
+  pcall(vim.api.nvim_buf_set_option, buf, "undolevels", -1)
+  pcall(vim.api.nvim_buf_set_lines, buf, 0, 0, false, {})
+  pcall(vim.api.nvim_buf_set_option, buf, "undolevels", previous)
+end
+return buf
 `;
 
 // gj/gk must follow the editor's visual wrapping, which Neovim's 120-column UI
@@ -2235,8 +2585,6 @@ class NeovimClient {
     this.pendingTextSync = false;
     this.composing = false;
     this.ime = null;
-    this.insertSession = false;
-    this.insertCanJoin = false;
     this.insertEnterKey = "";
     this.dotOrigin = null;
     this.cmdlineArmed = false;
@@ -2281,7 +2629,10 @@ class NeovimClient {
     this.flashView = null;
     this.flashTick = 0;
     this.flashRepositionQueued = false;
+    this.flashActiveUntil = 0;
     this.visualCaret = null;
+    this.caretTextStyleCache = new WeakMap();
+    this.hostUndoRedoCache = null;
     this.redrawCount = 0;
     this.modeInfoSets = 0;
     this.multiView =
@@ -2293,11 +2644,16 @@ class NeovimClient {
   }
 
   static async start(ctx, tool, settings, onState) {
+    const pluginName = PLUGIN_ID.replace(/'/g, "''");
+    const pluginVersion = String(ctx.manifest?.version || "0.1.0").replace(/'/g, "''");
+    const hostVersion = morzHostVersion().replace(/'/g, "''");
     const args = [
       "--cmd",
-      `let g:morz_plugin='${PLUGIN_ID.replace(/'/g, "''")}'`,
+      `let g:morz_plugin_name='${pluginName}'`,
       "--cmd",
-      `let g:morz_version='${String(ctx.manifest?.version || "0.1.0").replace(/'/g, "''")}'`,
+      `let g:morz_plugin_version='${pluginVersion}'`,
+      "--cmd",
+      `let g:morz_version='${hostVersion}'`,
     ];
     args.push(...splitArgs(settings.extraArgs));
     const proc = tool.spawn(args);
@@ -2339,7 +2695,7 @@ class NeovimClient {
         {},
       ]);
     } catch {
-      // Optional diagnostic.
+      // Optional host compatibility call.
     }
     if (this.channelId != null) {
       try {
@@ -2355,6 +2711,7 @@ class NeovimClient {
       try {
         await this.rpc.request("nvim_exec_lua", [buildEventBridgeLua(this.channelId), []], 5000);
         this.eventBridgeInstalled = true;
+        await this.syncMorzCommandIds();
       } catch {
         // Older/compatible hosts: fall back to post-input polling.
         this.eventBridgeInstalled = false;
@@ -2367,6 +2724,34 @@ class NeovimClient {
     }
     this.ready = true;
     this.emitState();
+  }
+
+  morzCommandIds() {
+    try {
+      const api = this.ctx.commands;
+      if (!api || typeof api.list !== "function") return [];
+      const list = api.list();
+      if (!Array.isArray(list)) return [];
+      return list
+        .map((command) => (command && typeof command.id === "string" ? command.id : ""))
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  async syncMorzCommandIds() {
+    if (!this.rpc || this.disposed) return;
+    const ids = this.morzCommandIds();
+    try {
+      await this.rpc.request(
+        "nvim_exec_lua",
+        ["local ids = ...\n_G.morz_command_ids = ids\nreturn true", [ids]],
+        5000,
+      );
+    } catch {
+      // Completion is best-effort.
+    }
   }
 
   emitState() {
@@ -2403,10 +2788,7 @@ class NeovimClient {
 
   async clearUndo(buf) {
     try {
-      const previous = await this.rpc.request("nvim_buf_get_option", [buf, "undolevels"], 3000);
-      await this.rpc.request("nvim_buf_set_option", [buf, "undolevels", -1], 3000);
-      await this.rpc.request("nvim_buf_set_lines", [buf, 0, 0, false, []], 3000);
-      await this.rpc.request("nvim_buf_set_option", [buf, "undolevels", previous], 3000);
+      await this.rpc.request("nvim_exec_lua", [NEOVIM_CLEAR_UNDO_LUA, [buf]], 3000);
     } catch {
       // Undo history is best-effort; never fail the session for it.
     }
@@ -2504,7 +2886,7 @@ class NeovimClient {
   }
 
   startFlashPolling() {
-    if (!this.settings.flashLabels || this.flashTimer != null || this.disposed) return;
+    if (this.flashTimer != null || this.disposed) return;
     if (typeof this.ctx.timers?.setInterval !== "function") return;
     this.flashTimer = this.ctx.timers.setInterval(() => {
       this.pollFlash().catch((error) => this.onRpcError(error));
@@ -2544,8 +2926,12 @@ class NeovimClient {
     }
   }
 
+  noteFlashActivity(ms = 1500) {
+    this.flashActiveUntil = Math.max(this.flashActiveUntil || 0, Date.now() + ms);
+  }
+
   async pollFlash() {
-    if (this.disposed || !this.active || !this.settings.flashLabels) return;
+    if (this.disposed || !this.active) return;
     if (!isSourceActive(this.ctx)) {
       this.clearFlash();
       return;
@@ -2553,10 +2939,17 @@ class NeovimClient {
     this.flashTick += 1;
     if (this.flashNs == null) {
       // Discover lazily: flash creates its namespace when the plugin loads.
-      if (this.flashTick % 10 !== 0) return;
+      // Try quickly once, then slow down to avoid an RPC every 1.5 s on hosts
+      // without flash.nvim.
+      if (this.flashTick !== 10 && this.flashTick % 20 !== 0) return;
       await this.discoverFlashNamespace();
       if (this.flashNs == null) return;
     }
+    const hasLabels = !!(
+      this.flashItems &&
+      (this.flashItems.labels.length || this.flashItems.ranges.length)
+    );
+    if (!hasLabels && Date.now() > (this.flashActiveUntil || 0)) return;
     const { view, entry } = this.activeViewEntry();
     if (!view || !entry) return;
     if (this.flashView && this.flashView !== view) this.clearFlash();
@@ -2655,6 +3048,33 @@ class NeovimClient {
     const guicursor = settings.followGuicursor ? this.guicursorStyle : null;
     if (CURSOR_STYLES.includes(guicursor)) return guicursor;
     return CURSOR_STYLES.includes(configured) ? configured : "block";
+  }
+
+  caretTextStyleFor(view, parent) {
+    const root = document.documentElement;
+    const key = [
+      root.className,
+      root.getAttribute("style") || "",
+      parent.className || "",
+      view?.dom?.className || "",
+    ].join("\u0000");
+    const cached = this.caretTextStyleCache.get(parent);
+    if (cached && cached.key === key) return cached.style;
+    const computed = getComputedStyle(parent);
+    const background = computed.backgroundColor;
+    const style = {
+      fontFamily: computed.fontFamily,
+      fontSize: computed.fontSize,
+      fontWeight: computed.fontWeight,
+      fontStyle: computed.fontStyle,
+      letterSpacing: computed.letterSpacing,
+      color:
+        background && background !== "rgba(0, 0, 0, 0)"
+          ? background
+          : "var(--bg-color, #fff)",
+    };
+    this.caretTextStyleCache.set(parent, { key, style });
+    return style;
   }
 
   renderVisualCaret() {
@@ -2808,20 +3228,16 @@ class NeovimClient {
           const at = view.domAtPos(offset);
           const parent = at.node.nodeType === 3 ? at.node.parentElement : at.node;
           if (parent && parent.nodeType === 1) {
-            const computed = getComputedStyle(parent);
-            const background = computed.backgroundColor;
-            el.style.fontFamily = computed.fontFamily;
-            el.style.fontSize = computed.fontSize;
-            el.style.fontWeight = computed.fontWeight;
-            el.style.fontStyle = computed.fontStyle;
-            el.style.letterSpacing = computed.letterSpacing;
+            const textStyle = this.caretTextStyleFor(view, parent);
+            el.style.fontFamily = textStyle.fontFamily;
+            el.style.fontSize = textStyle.fontSize;
+            el.style.fontWeight = textStyle.fontWeight;
+            el.style.fontStyle = textStyle.fontStyle;
+            el.style.letterSpacing = textStyle.letterSpacing;
             el.style.lineHeight = `${cellHeight}px`;
             el.style.textAlign = "left";
             el.style.whiteSpace = "pre";
-            el.style.color =
-              background && background !== "rgba(0, 0, 0, 0)"
-                ? background
-                : "var(--bg-color, #fff)";
+            el.style.color = textStyle.color;
             el.textContent = glyph;
           }
         } catch {
@@ -3138,20 +3554,30 @@ class NeovimClient {
     const lines = splitLines(text);
     let entry = this.buffers.get(path);
     if (!entry) {
-      const buf = await this.rpc.request("nvim_create_buf", [true, false]);
+      const created = await this.rpc.request(
+        "nvim_exec_lua",
+        [NEOVIM_CREATE_BUFFER_LUA, [lines]],
+        5000,
+      );
+      const id =
+        typeof created === "number" ? created : Number(created && created.id);
+      const buf =
+        created && typeof created === "object" && created.__nvimType
+          ? created
+          : { __nvimType: "Buffer", id: Number.isFinite(id) ? id : 0 };
       entry = { buf, id: buf.id, path, lines, textLength: text.length, syncedText: text, primed: false, expected: [], pendingEchoes: [], lastTick: 0, localTick: 0 };
       this.buffers.set(path, entry);
       this.byId.set(buf.id, entry);
-      await this.rpc.request("nvim_buf_set_lines", [buf, 0, -1, false, lines]);
-      await this.clearUndo(buf);
       await this.rpc.request("nvim_buf_attach", [buf, true, {}]);
-    } else if (!createOnly && entry.lines.join("\n") !== text) {
+    } else if (!createOnly) {
       const nvimText = entry.lines.join("\n");
+      if (nvimText === text) return entry;
       const base = typeof entry.syncedText === "string" ? entry.syncedText : nvimText;
       const nvimChanged = nvimText !== base;
       const morzChanged = text !== base;
       if (morzChanged && !nvimChanged) {
         entry.expected.push({ first: 0, last: entry.lines.length, data: lines, lines });
+        if (entry.expected.length > 20) entry.expected.shift();
         await this.rpc.request("nvim_buf_set_lines", [entry.buf, 0, -1, false, lines]);
         entry.lines = lines;
         entry.textLength = text.length;
@@ -3193,7 +3619,7 @@ class NeovimClient {
   async setCursorToNvim(view, entry, offset = null) {
     if (!entry) return;
     const head = offset == null ? this.cursorOffsetForNvim(view) : offset;
-    const [line, byteColumn] = offsetToLineByte(view.state.doc.toString(), head);
+    const [line, byteColumn] = docLineByteAt(view.state.doc, head);
     try {
       await this.rpc.request("nvim_win_set_cursor", [0, [line + 1, byteColumn]]);
     } catch (error) {
@@ -3204,34 +3630,41 @@ class NeovimClient {
 
   handleKeydown(view, event) {
     if (!this.active || this.disposed) return false;
-    if (activeState?.recording) return false;
     if (view !== this.ctx.editor.view()) return false;
     if (!isSourceActive(this.ctx)) return false;
     if (!editorHasFocus(view)) return false;
     if (this.composing || view.composing || event.isComposing || event.defaultPrevented) return false;
     if (MODIFIER_KEYS.has(event.key)) return false;
-    if (this.suspended) return !this.hostOwnsShortcut(event);
-
-    if (isConflictingShortcut(activeState, event, this.rawMode, this.mode)) {
-      this.notifyShortcutConflict(event);
-      return true;
+    const globallyChecked = !!event && globalCheckedKeyEvents.has(event);
+    if (this.suspended) {
+      if (!globallyChecked && this.isHostUndoRedoShortcut(event)) return true;
+      if (isBlacklistedShortcut(activeState, event, this.rawMode, this.mode)) return false;
+      return !this.hostOwnsShortcut(event);
     }
 
-    if (isWhitelistedShortcut(activeState, event, this.rawMode, this.mode)) {
-      const key = nvimKey(event);
-      if (!key) return false;
-      if (this.cmdlineArmed) this.cmdlineBuffer = null;
-      this.sendKey(key);
-      return true;
+    if (!globallyChecked) {
+      if (isConflictingShortcut(activeState, event, this.rawMode, this.mode)) {
+        this.notifyShortcutConflict(event);
+        return true;
+      }
+
+      if (isWhitelistedShortcut(activeState, event, this.rawMode, this.mode)) {
+        const key = nvimKey(event);
+        if (!key) return false;
+        if (this.cmdlineArmed) this.cmdlineBuffer = null;
+        this.sendKey(key);
+        return true;
+      }
+
+      if (this.isHostUndoRedoShortcut(event)) return true;
     }
 
     if (this.hostOwnsShortcut(event)) return false;
 
     if (isBlacklistedShortcut(activeState, event, this.rawMode, this.mode)) {
-      // Insert mode lets Morz/CodeMirror/WebView handle the key; elsewhere a
-      // blacklisted key must be swallowed to keep normal/visual input from
-      // entering the document.
-      return this.mode !== "insert";
+      // Kept in Morz: let the shortcut propagate to Morz/host handling instead
+      // of sending it to Neovim or swallowing it here.
+      return false;
     }
 
     if (!this.useCmdlinePalette() && this.cmdlineArmed) {
@@ -3271,13 +3704,10 @@ class NeovimClient {
         this.enqueueLeaveInsert();
         return true;
       }
-      if (this.settings.neovimOwnsInsertKeys) {
-        const key = nvimKey(event);
-        if (!key) return false;
-        this.sendKey(key);
-        return true;
-      }
-      return false;
+      const key = nvimKey(event);
+      if (!key) return false;
+      this.sendKey(key);
+      return true;
     }
 
     const key = nvimKey(event);
@@ -3309,6 +3739,7 @@ class NeovimClient {
 
   sendKey(key) {
     if (!key || this.suspended) return;
+    this.noteFlashActivity();
     if (!this.syncReady) {
       this.pendingKeys.push(key);
       return;
@@ -3373,8 +3804,38 @@ class NeovimClient {
     return this.ctx.ui.matchesShortcut(event) === true;
   }
 
+  hostUndoRedoShortcutSet() {
+    if (this.hostUndoRedoCache) return this.hostUndoRedoCache;
+    const mac = isMacPlatform();
+    let shortcuts = null;
+    try {
+      const api = this.ctx.commands;
+      if (api && typeof api.list === "function") {
+        shortcuts = hostUndoRedoShortcutsFromCommands(
+          api.list({ includeHidden: true, includeDisabled: true }),
+          mac,
+        );
+      }
+    } catch {
+      shortcuts = null;
+    }
+    if (shortcuts === null) shortcuts = defaultHostUndoRedoShortcuts(mac);
+    this.hostUndoRedoCache = shortcuts;
+    return shortcuts;
+  }
+
+  refreshHostUndoRedoShortcuts() {
+    this.hostUndoRedoCache = null;
+  }
+
+  isHostUndoRedoShortcut(event) {
+    const id = hostShortcutIdFromEvent(event);
+    if (!id) return false;
+    return this.hostUndoRedoShortcutSet().has(id);
+  }
+
   useCmdlinePalette() {
-    return this.hasQuickPick && this.settings.cmdlinePalette !== false;
+    return this.hasQuickPick;
   }
 
   openCmdlinePalette(initialQuery = "", keepRange = false, neovimText = initialQuery) {
@@ -3875,26 +4336,24 @@ return true
         value: { run: true, raw: q },
       },
     ];
-    if (this.settings.cmdlineCompletion !== false) {
-      let names = [];
-      try {
-        names = await this.getCompletion(q);
-      } catch (error) {
-        this.record("complete", errorText(error));
-      }
-      const seen = new Set([q]);
-      for (const name of names) {
-        if (typeof name !== "string" || !name) continue;
-        const full = stitchCompletion(q, name);
-        if (!full || full === q || seen.has(full)) continue;
-        seen.add(full);
-        items.push({
-          label: full,
-          detail: tr(this.ctx, "cmdline.completion", "completion", "补全"),
-          value: { complete: true },
-        });
-        if (items.length >= 200) break;
-      }
+    let names = [];
+    try {
+      names = await this.getCompletion(q);
+    } catch (error) {
+      this.record("complete", errorText(error));
+    }
+    const seen = new Set([q]);
+    for (const name of names) {
+      if (typeof name !== "string" || !name) continue;
+      const full = stitchCompletion(q, name);
+      if (!full || full === q || seen.has(full)) continue;
+      seen.add(full);
+      items.push({
+        label: full,
+        detail: tr(this.ctx, "cmdline.completion", "completion", "补全"),
+        value: { complete: true },
+      });
+      if (items.length >= 200) break;
     }
     return items;
   }
@@ -3915,6 +4374,11 @@ return true
       const next = String(item.label || "");
       this.syncCmdlineText(next);
       this.openCmdlinePalette(next, true, next);
+      if (this.palette && typeof this.palette.setValue === "function") {
+        // The host closes the old picker before onPick and selects all text when
+        // a picker opens; collapse the new picker's caret to the end.
+        this.palette.setValue(next);
+      }
       return;
     }
     const line = String(value.raw ?? query ?? "");
@@ -4067,6 +4531,69 @@ return true
     }
   }
 
+  async handleMorzCommand(params) {
+    const raw = Array.isArray(params) ? params[0] : params;
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id) return;
+    await this.runMorzAppCommand(id);
+  }
+
+  async handleMorzCommandPalette() {
+    await this.runMorzAppCommand("view.commandPalette", {
+      en: "Morz command palette is not available in this host.",
+      zh: "当前宿主无法打开 Morz 命令搜索面板。",
+    });
+  }
+
+  handleMorzCommandUsage() {
+    this.notifyText(
+      tr(
+        this.ctx,
+        "notice.commandUsage",
+        "Usage: :Morz command [id]",
+        "用法：:Morz command [id]",
+      ),
+      "error",
+    );
+  }
+
+  async runMorzAppCommand(id, unavailable = null) {
+    const api = this.ctx.commands;
+    if (!api || typeof api.run !== "function") {
+      this.notifyText(
+        tr(
+          this.ctx,
+          "notice.commandUnavailable",
+          "Morz command registry is unavailable in this host.",
+          "当前宿主不支持 Morz 命令注册表。",
+        ),
+        "error",
+      );
+      return;
+    }
+    try {
+      const accepted = await api.run(id);
+      if (accepted === false) {
+        const message = unavailable || {
+          en: `Morz command is not available: ${id}`,
+          zh: `Morz 命令不可用：${id}`,
+        };
+        this.notifyText(tr(this.ctx, "notice.commandNotAvailable", message.en, message.zh), "error");
+      }
+    } catch (error) {
+      this.record("command", `${id}: ${errorText(error)}`);
+      this.notifyText(
+        tr(
+          this.ctx,
+          "notice.commandFailed",
+          `Failed to run Morz command: ${id}`,
+          `运行 Morz 命令失败：${id}`,
+        ) + `: ${errorText(error)}`,
+        "error",
+      );
+    }
+  }
+
   notifyText(text, kind = "info") {
     const message = String(text ?? "").trim();
     if (!message) return;
@@ -4180,7 +4707,7 @@ return true
         const text = chunkText(content);
         if (!text) continue;
         console.info(
-          `[morz-neovim] history: ${commandName ? `${commandName}: ${text}` : text}`,
+          `[morz.neovim] history: ${commandName ? `${commandName}: ${text}` : text}`,
         );
       }
       return;
@@ -4212,7 +4739,7 @@ return true
   }
 
   handlePromptShow(content, prompt, level) {
-    if (!this.hasQuickPick || this.disposed || this.settings.cmdlinePalette === false) return;
+    if (!this.hasQuickPick || this.disposed) return;
     const text = String(prompt ?? "");
     if (!text.trim()) return;
     this.cmdlineOwned = false;
@@ -4584,7 +5111,7 @@ return true
     // The WebView console is the only log sink. Keep the line bounded so a
     // runaway RPC payload cannot flood the console or the host bridge.
     const text = String(message ?? "").slice(0, 2000);
-    const line = `[morz-neovim ${new Date().toISOString()}] ${String(kind || "event")}: ${text}`;
+    const line = `[morz.neovim ${new Date().toISOString()}] ${String(kind || "event")}: ${text}`;
     try {
       const level =
         kind === "stderr" || kind === "rpc" || /failed|error|collision/i.test(text)
@@ -4695,36 +5222,44 @@ return true
     const path =
       typeof change.path === "string" ? change.path : this.ctx.active.path() || "";
     this.enqueueWrite(
-      () => this.syncIncrementalChange(changes, path, text.length),
+      () => this.syncIncrementalChange(changes, path, text),
       "sync text",
     );
   }
 
-  async syncIncrementalChange(changes, path, newLength) {
+  async syncIncrementalChange(changes, path, newText) {
     if (!this.active || this.disposed || !isSourceActive(this.ctx)) return false;
     const entry = this.buffers.get(path);
     if (!entry) return false;
     const view = this.ctx.editor.view();
     const isCurrent = !!view && path === (this.ctx.active.path() || "");
     const oldLines = entry.lines;
+    const expectedText = typeof newText === "string" ? newText : null;
+    const newLength = expectedText !== null ? expectedText.length : null;
     const delta = changes.reduce(
       (sum, change) => sum + String(change.insert || "").length - (change.to - change.from),
       0,
     );
-    if (linesLength(oldLines) !== newLength - delta) {
+    if (newLength !== null && linesLength(oldLines) !== newLength - delta) {
       // The cached Neovim lines drifted from the editor; fall back to a diff sync.
+      if (isCurrent) await this.syncTextToNvim();
+      return false;
+    }
+    const nextLines = applyChangesToLines(oldLines, changes);
+    const nextText = nextLines.join("\n");
+    if (expectedText !== null && nextText !== expectedText) {
+      // Same length can still hide content drift; verify against the real doc.
       if (isCurrent) await this.syncTextToNvim();
       return false;
     }
     const patches = changesToNvimPatches(oldLines, changes);
     if (patches.length === 0) return false;
-    const nextLines = applyChangesToLines(oldLines, changes);
     this.suppressEvents = true;
     this.pendingTextSync = true;
     this.suppressUntil = Date.now() + 300;
     entry.expected.length = 0;
     if (!Array.isArray(entry.pendingEchoes)) entry.pendingEchoes = [];
-    entry.pendingEchoes.push(nextLines.join("\n"));
+    entry.pendingEchoes.push(nextText);
     if (entry.pendingEchoes.length > 20) entry.pendingEchoes.shift();
     try {
       const payload = patches
@@ -4741,17 +5276,22 @@ return true
         .request("nvim_buf_get_changedtick", [entry.buf], 3000)
         .catch(() => null);
       if (typeof beforeTick === "number") entry.localTick = beforeTick + patches.length;
-      const join = this.insertSession && this.insertCanJoin;
+      let cursorArg = null;
+      if (isCurrent && view) {
+        const [row, column] = docLineByteAt(
+          view.state.doc,
+          this.cursorOffsetForNvim(view),
+        );
+        cursorArg = [row + 1, column];
+      }
       await this.rpc.request(
         "nvim_exec_lua",
-        [NEOVIM_SET_TEXT_LUA, [entry.buf, payload, join]],
+        [NEOVIM_SET_TEXT_LUA, [entry.buf, payload, cursorArg]],
         5000,
       );
       entry.lines = nextLines;
       entry.textLength = linesLength(nextLines);
-      entry.syncedText = nextLines.join("\n");
-      this.insertCanJoin = true;
-      if (isCurrent && view) await this.setCursorToNvim(view, entry);
+      entry.syncedText = nextText;
     } catch (error) {
       entry.pendingEchoes.length = 0;
       if (toolErrorCode(error) === "rpc_error") {
@@ -4782,7 +5322,6 @@ return true
       return;
     }
     if (state) state.cursor = view.state.selection.main.head;
-    this.renderVisualCaret();
     if (!this.syncCursorDebounced) {
       this.syncCursorDebounced = this.ctx.timers.debounce(() => {
         this.enqueueWrite(() => this.syncCursorToNvim(), "sync cursor");
@@ -4939,22 +5478,27 @@ return true
       data: diff.lines,
       lines: nextLines,
     });
+    if (entry.expected.length > 20) entry.expected.shift();
     try {
       const beforeTick = await this.rpc
         .request("nvim_buf_get_changedtick", [entry.buf], 3000)
         .catch(() => null);
       if (typeof beforeTick === "number") entry.localTick = beforeTick + 1;
-      await this.rpc.request("nvim_buf_set_lines", [
-        entry.buf,
-        diff.start,
-        diff.start + diff.deleteCount,
-        false,
-        diff.lines,
-      ]);
+      const [row, column] = docLineByteAt(
+        view.state.doc,
+        this.cursorOffsetForNvim(view),
+      );
+      await this.rpc.request(
+        "nvim_exec_lua",
+        [
+          NEOVIM_SET_LINES_LUA,
+          [entry.buf, diff.start, diff.start + diff.deleteCount, false, diff.lines, [row + 1, column]],
+        ],
+        10000,
+      );
       entry.lines = nextLines;
       entry.textLength = text.length;
       entry.syncedText = text;
-      await this.setCursorToNvim(view, entry);
     } finally {
       this.suppressEvents = false;
       this.pendingTextSync = false;
@@ -5150,13 +5694,10 @@ return true
     }
     if (nextMode === "insert") {
       this.clearVisualCaret();
-      this.insertSession = true;
-      this.insertCanJoin = this.insertEnterKey === "o" || this.insertEnterKey === "O";
       if (!this.dotOrigin) this.beginInsertTracking();
       return;
     }
     if (previous === "insert") {
-      this.insertSession = false;
       this.insertEnterKey = "";
       this.dotOrigin = null;
     }
@@ -5247,14 +5788,19 @@ return true
     const ime = this.ime;
     this.ime = null;
     if (!ime) return;
+    if (!this.active || this.disposed) return;
+    if (!isSourceActive(this.ctx)) return;
+    if (view && view !== this.ctx.editor.view()) return;
     // Let CodeMirror apply the final composition text before measuring it.
     this.ctx.timers.setTimeout(() => this.finishIme(ime), 0);
   }
 
   finishIme(ime) {
-    if (this.disposed) return;
-    const view = this.ctx.editor.view() || ime.view;
+    if (this.disposed || !this.active) return;
+    if (!isSourceActive(this.ctx)) return;
+    const view = this.ctx.editor.view();
     if (!view || !view.state) return;
+    if (ime.view && view !== ime.view) return;
     const head = Math.min(view.state.selection.main.head, view.state.doc.length);
     const from = Math.min(ime.from, head);
     const to = Math.max(from, head);
@@ -5344,6 +5890,22 @@ return true
     }
     if (method === "morz_motion") {
       this.handleMotion(params);
+      return;
+    }
+    if (method === "morz_command") {
+      this.handleMorzCommand(params).catch((error) => {
+        this.record("command", errorText(error));
+      });
+      return;
+    }
+    if (method === "morz_command_palette") {
+      this.handleMorzCommandPalette().catch((error) => {
+        this.record("command", errorText(error));
+      });
+      return;
+    }
+    if (method === "morz_command_usage") {
+      this.handleMorzCommandUsage();
       return;
     }
     if (method === "nvim_buf_lines_event") {
@@ -5448,7 +6010,7 @@ return true
           try {
             this.ctx.active.applyChanges([change], {
               source: "remote",
-              userEvent: "morz-neovim.remote",
+              userEvent: "morz.neovim.remote",
             });
             applied = true;
           } catch {
@@ -5460,7 +6022,7 @@ return true
           try {
             view.dispatch({
               changes: change,
-              userEvent: "morz-neovim.remote",
+              userEvent: "morz.neovim.remote",
             });
           } finally {
             this.applyingEditorChange = false;
@@ -5490,28 +6052,11 @@ return true
     this.stopFlashPolling();
     this.clearFlash();
     this.clearVisualCaret();
-    try {
-      if (this.rpc && !this.rpc.closed) {
-        await this.rpc.request("nvim_command", ["qa!"], 1200);
-      }
-    } catch {
-      // The process may already be gone.
-    }
-    try {
-      this.rpc?.dispose();
-    } catch {
-      // ignore
-    }
-    try {
-      await this.proc.end?.();
-    } catch {
-      // ignore
-    }
-    try {
-      await this.proc.kill?.();
-    } catch {
-      // ignore
-    }
+    // Do not send `qa!` or await `end()` here: disabling the plugin revokes the
+    // tool process in the host, and a pending RPC quit or stdin close can block
+    // for over a second. Close RPC and start one kill; the host finishes the
+    // teardown asynchronously.
+    disposeRpcAndProcess(this.rpc, this.proc);
     this.buffers.clear();
     this.byId.clear();
     this.pendingLines.clear();
@@ -5521,7 +6066,7 @@ return true
 }
 
 // ---------------------------------------------------------------------------
-// CSS, status bar and diagnostics
+// CSS and status bar
 // ---------------------------------------------------------------------------
 
 function installStyle(ctx) {
@@ -5700,29 +6245,345 @@ html.morz-neovim-selection .cm-editor.md-source:not(.is-readonly) .cm-cursorLaye
   min-height: 150px;
 }
 
-.morz-neovim-panel {
-  padding: 10px;
-  font: 13px/1.6 var(--ui-font, sans-serif);
-  color: var(--text-color);
+/* Neovim tools panel */
+.morz-neovim-tools {
+  --mn-border: var(--ui-border, var(--background-modifier-border, rgba(127, 127, 127, 0.24)));
+  --mn-text: var(--ui-text, var(--text-normal, inherit));
+  --mn-strong: var(--ui-strong, var(--text-normal, inherit));
+  --mn-muted: var(--ui-text-muted, var(--text-muted, rgba(127, 127, 127, 0.9)));
+  --mn-panel: var(--ui-panel, var(--background-secondary, rgba(127, 127, 127, 0.06)));
+  --mn-input: var(--ui-bg, var(--background-primary, rgba(127, 127, 127, 0.05)));
+  --mn-accent: var(--ui-accent, var(--interactive-accent, #57a143));
+  --mn-accent-text: var(--ui-on-accent, #fff);
+  --mn-danger: var(--text-error, var(--color-red, #d05252));
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+  color: var(--mn-text);
+  font-family: var(--ui-font, var(--font-interface, sans-serif));
+  font-size: 13px;
+  line-height: 1.45;
 }
-.morz-neovim-panel h3 { margin: 0 0 8px; font-size: 14px; }
-.morz-neovim-panel h4 {
-  margin: 14px 0 6px;
-  font-size: 12px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  opacity: 0.65;
+.morz-neovim-tools * {
+  box-sizing: border-box;
 }
-.morz-neovim-panel dl {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 4px 10px;
+.morz-neovim-tools [hidden] {
+  display: none !important;
+}
+.morz-neovim-tools-header {
+  min-width: 0;
+}
+.morz-neovim-tools-heading {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--mn-strong);
+}
+.morz-neovim-tools-intro {
   margin: 0;
+  color: var(--mn-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
-.morz-neovim-panel dt { opacity: 0.65; }
-.morz-neovim-panel dd { margin: 0; }
-.morz-neovim-panel ul { margin: 0; padding-left: 18px; }
-.morz-neovim-panel code { font-family: var(--monospace); font-size: 0.92em; }
+.morz-neovim-tools-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--mn-border);
+  border-radius: 10px;
+  background: var(--mn-panel);
+}
+.morz-neovim-tools-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.morz-neovim-tools-card-title-wrap {
+  min-width: 0;
+}
+.morz-neovim-tools-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.morz-neovim-tools-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--mn-strong);
+}
+.morz-neovim-tools-subtitle {
+  margin: 3px 0 0;
+  color: var(--mn-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.morz-neovim-tools-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.16);
+  color: var(--mn-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.morz-neovim-tools-segmented {
+  display: inline-flex;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 3px;
+  gap: 2px;
+  border: 1px solid var(--mn-border);
+  border-radius: 8px;
+  background: rgba(127, 127, 127, 0.08);
+}
+.morz-neovim-tools-segment {
+  border: 0;
+  background: transparent;
+  color: var(--mn-muted);
+  padding: 5px 10px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.morz-neovim-tools-segment:hover {
+  background: rgba(127, 127, 127, 0.12);
+  color: var(--mn-text);
+}
+.morz-neovim-tools-segment.is-active {
+  background: var(--mn-accent);
+  color: var(--mn-accent-text);
+}
+.morz-neovim-tools-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.morz-neovim-tools-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.morz-neovim-tools-label {
+  color: var(--mn-muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.morz-neovim-tools-control {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--mn-border);
+  border-radius: 7px;
+  background: var(--mn-input);
+  color: var(--mn-text);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.morz-neovim-tools-control:focus {
+  border-color: var(--mn-accent);
+  box-shadow: 0 0 0 2px rgba(87, 161, 67, 0.18);
+}
+.morz-neovim-tools-hint {
+  margin: 0;
+  color: var(--mn-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.morz-neovim-tools-output-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.morz-neovim-tools-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.morz-neovim-tools-btn {
+  appearance: none;
+  border: 1px solid var(--mn-border);
+  border-radius: 7px;
+  background: var(--mn-input);
+  color: var(--mn-text);
+  padding: 5px 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.morz-neovim-tools-btn:hover:not(:disabled) {
+  background: rgba(127, 127, 127, 0.14);
+}
+.morz-neovim-tools-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.morz-neovim-tools-btn-primary {
+  border-color: transparent;
+  background: var(--mn-accent);
+  color: var(--mn-accent-text);
+}
+.morz-neovim-tools-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+  background: var(--mn-accent);
+}
+.morz-neovim-tools-btn-danger {
+  color: var(--mn-danger);
+  border-color: rgba(208, 82, 82, 0.35);
+  background: rgba(208, 82, 82, 0.06);
+}
+.morz-neovim-tools-btn-danger:hover:not(:disabled) {
+  background: rgba(208, 82, 82, 0.14);
+}
+.morz-neovim-tools-record.is-recording,
+.morz-neovim-tools-card.is-recording {
+  border-color: var(--mn-accent);
+}
+.morz-neovim-tools-record.is-recording {
+  background: var(--mn-accent);
+  color: var(--mn-accent-text);
+}
+.morz-neovim-tools-code {
+  margin: 0;
+  padding: 10px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--mn-border);
+  border-radius: 8px;
+  background: var(--mn-input);
+  color: var(--mn-text);
+  font: 12px/1.55 var(--monospace, ui-monospace, SFMono-Regular, Consolas, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.morz-neovim-tools-code.is-empty {
+  color: var(--mn-muted);
+  white-space: normal;
+}
+.morz-neovim-tools-code code {
+  font: inherit;
+}
+.morz-neovim-tools-card-whitelist .morz-neovim-tools-title::before,
+.morz-neovim-tools-card-blacklist .morz-neovim-tools-title::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--mn-accent);
+  vertical-align: middle;
+}
+.morz-neovim-tools-card-blacklist .morz-neovim-tools-title::before {
+  background: var(--mn-muted);
+}
+.morz-neovim-tools-shortcut-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.morz-neovim-tools-shortcut {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--mn-input);
+}
+.morz-neovim-tools-shortcut.is-invalid {
+  border-color: rgba(208, 82, 82, 0.45);
+  background: rgba(208, 82, 82, 0.09);
+}
+.morz-neovim-tools-shortcut-key {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--mn-text);
+  font: 12px/1.4 var(--monospace, ui-monospace, SFMono-Regular, Consolas, monospace);
+}
+.morz-neovim-tools-shortcut.is-invalid .morz-neovim-tools-shortcut-key {
+  color: var(--mn-danger);
+}
+.morz-neovim-tools-shortcut-reason {
+  flex: 0 1 auto;
+  color: var(--mn-danger);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.morz-neovim-tools-icon-btn {
+  appearance: none;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mn-muted);
+  font: 16px/1 inherit;
+  cursor: pointer;
+}
+.morz-neovim-tools-icon-btn:hover {
+  border-color: rgba(208, 82, 82, 0.35);
+  background: rgba(208, 82, 82, 0.12);
+  color: var(--mn-danger);
+}
+.morz-neovim-tools-empty {
+  padding: 8px 4px;
+  color: var(--mn-muted);
+  font-size: 12px;
+  font-style: italic;
+}
+.morz-neovim-tools-lists {
+  align-items: start;
+}
+@media (max-width: 420px) {
+  .morz-neovim-tools {
+    padding: 10px;
+    gap: 10px;
+  }
+  .morz-neovim-tools-card {
+    padding: 10px;
+  }
+  .morz-neovim-tools-segmented {
+    width: 100%;
+  }
+  .morz-neovim-tools-segment {
+    flex: 1 1 0;
+  }
+}
+
 `;
   document.head.append(style);
   ctx.onDispose(() => style.remove());
@@ -5782,322 +6643,601 @@ function refreshStatus() {
   state.bar.refresh();
 }
 
-async function saveShortcutList(ctx, list) {
-  const state = activeState;
-  if (!state) return;
-  const text = list
-    .map((entry) => formatKeyEntry(entry))
-    .filter(Boolean)
-    .join("\n");
-  state.settings.sendToNeovimKeys = text;
-  applyShortcutConfig(state);
-  notifyShortcutConfig(ctx, state);
+// ---------------------------------------------------------------------------
+// Neovim tools panel
+// ---------------------------------------------------------------------------
+
+function luaConfigString(value) {
+  const text = String(value ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t");
+  return `"${text}"`;
+}
+
+function capitalizeFirstLetter(value) {
+  return String(value ?? "").replace(
+    /^(\s*)(\S)/,
+    (_match, space, char) => `${space}${char.toUpperCase()}`,
+  );
+}
+
+function generateMorzLuaConfig(mode, value, command) {
+  const id = command && typeof command.id === "string" ? command.id.trim() : "";
+  const text = String(value ?? "").trim();
+  if (!id || !text) return "";
+  const description = luaConfigString(command.name || id);
+  if (mode === "command") {
+    const name = capitalizeFirstLetter(text);
+    return `vim.api.nvim_create_user_command(${luaConfigString(name)}, function()\n  morz_command(${luaConfigString(id)})\nend, { desc = ${description} })`;
+  }
+  return `vim.keymap.set("n", ${luaConfigString(text)}, ${luaConfigString(`<Cmd>Morz command ${id}<CR>`)}, { desc = ${description} })`;
+}
+
+function shortcutEditorLines(value) {
+  return String(value ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function validateShortcutLine(line, lineNumber, source) {
+  const parsed = parseKeyLine(line, lineNumber, source);
+  if (!parsed) return { valid: true, empty: true };
+  if (parsed.error) return { valid: false, error: "syntax", detail: parsed.error };
+  if (!isShortcutDescriptor(parsed.entry.descriptor)) {
+    return { valid: false, error: "unsupported" };
+  }
+  return { valid: true, entry: parsed.entry };
+}
+
+function listMorzCommandsForTools(ctx) {
   try {
-    await ctx.settings.set({ sendToNeovimKeys: text });
-  } catch (error) {
-    notifyError(ctx, "notice.shortcutsSave", "Failed to save shortcuts", "保存快捷键失败", error);
+    const api = ctx.commands;
+    if (!api || typeof api.list !== "function") return [];
+    const list = api.list();
+    if (!Array.isArray(list)) return [];
+    return list.filter((command) => command && typeof command.id === "string" && command.id);
+  } catch {
+    return [];
   }
 }
 
-function startShortcutRecording(ctx, refresh) {
-  const state = activeState;
-  if (!state || state.recording) return;
-  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-  state.recording = true;
-  let timer = null;
-  const finish = () => {
-    if (!state.recording) return;
-    state.recording = false;
-    window.removeEventListener("keydown", onKey, true);
-    if (timer != null) ctx.timers.clear(timer);
-    timer = null;
-    if (state.stopRecording === finish) state.stopRecording = null;
-    refresh();
-  };
-  const onKey = (event) => {
-    if (MODIFIER_KEYS.has(event.key)) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      return;
-    }
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.metaKey) {
-      finish();
-      return;
-    }
-    const descriptor = descriptorFromEvent(event);
-    finish();
-    if (!descriptor) return;
-    const entry = {
-      modes: null,
-      descriptor,
-      id: descriptorId(descriptor),
-      notation: descriptorNotation(descriptor),
-      line: 0,
-      source: "user",
-    };
-    const list = [...state.neovimShortcuts];
-    if (!list.some((item) => item.id === entry.id && !item.modes)) list.push(entry);
-    saveShortcutList(ctx, list)
-      .then(() => refresh())
-      .catch((error) => notifyError(ctx, "notice.shortcutsSave", "Failed to save shortcuts", "保存快捷键失败", error));
-  };
-  window.addEventListener("keydown", onKey, true);
-  timer = ctx.timers.setTimeout(finish, 10000);
-  state.stopRecording = finish;
-  refresh();
+let toolsFieldSequence = 0;
+
+function createToolNode(tag, className = "", text = null) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
 }
 
-function renderShortcutEditor(ctx) {
+function renderNeovimToolsPanel(ctx) {
   const state = activeState;
-  const box = document.createElement("div");
-  if (!state) return box;
-  const render = () => {
-    box.replaceChildren();
-    const title = document.createElement("h4");
-    title.textContent = tr(ctx, "panel.shortcuts", "Keys sent to Neovim", "交给 Neovim 的快捷键");
-    box.append(title);
+  if (state?.toolsPanel?.stopRecording) state.toolsPanel.stopRecording();
 
-    if (state.recording) {
-      const hint = document.createElement("p");
-      hint.textContent = tr(ctx, "panel.shortcuts.recording", "Press a key combination… (Esc cancels)", "请按下组合键……（Esc 取消）");
-      box.append(hint);
-      const cancel = document.createElement("button");
-      cancel.type = "button";
-      cancel.textContent = tr(ctx, "panel.shortcuts.cancel", "Cancel", "取消");
-      cancel.onclick = () => state.stopRecording?.();
-      box.append(cancel);
-    } else {
-      const record = document.createElement("button");
-      record.type = "button";
-      record.textContent = tr(ctx, "panel.shortcuts.record", "Record shortcut", "录制快捷键");
-      record.onclick = () => startShortcutRecording(ctx, render);
-      box.append(record);
+  const root = createToolNode("div", "morz-neovim-tools");
+  root.dataset.plugin = PLUGIN_ID;
+
+  const header = createToolNode("div", "morz-neovim-tools-header");
+  header.append(
+    createToolNode(
+      "h2",
+      "morz-neovim-tools-heading",
+      tr(ctx, "tools.title", "Neovim tools", "Neovim 工具"),
+    ),
+    createToolNode(
+      "p",
+      "morz-neovim-tools-intro",
+      tr(
+        ctx,
+        "tools.intro",
+        "Generate init.lua bindings for Morz commands and manage shortcut lists.",
+        "为 Morz 命令生成 init.lua 配置，并快速管理快捷键名单。",
+      ),
+    ),
+  );
+  root.append(header);
+
+  // Mapping generator -------------------------------------------------------
+  const generatorCard = createToolNode("section", "morz-neovim-tools-card");
+  const generatorHead = createToolNode("div", "morz-neovim-tools-card-head");
+  const generatorTitleWrap = createToolNode("div", "morz-neovim-tools-card-title-wrap");
+  generatorTitleWrap.append(
+    createToolNode(
+      "h3",
+      "morz-neovim-tools-title",
+      tr(ctx, "tools.generator.title", "Mapping generator", "映射生成器"),
+    ),
+    createToolNode(
+      "p",
+      "morz-neovim-tools-subtitle",
+      tr(
+        ctx,
+        "tools.generator.subtitle",
+        "Create Lua snippets for init.lua from any Morz command.",
+        "把任意 Morz 命令生成为可直接粘贴到 init.lua 的 Lua 配置。",
+      ),
+    ),
+  );
+  generatorHead.append(generatorTitleWrap);
+  generatorCard.append(generatorHead);
+
+  const modeBar = createToolNode("div", "morz-neovim-tools-segmented");
+  modeBar.setAttribute("role", "tablist");
+  const modeButtons = {};
+  for (const [modeValue, en, zh] of [
+    ["mapping", "Key mapping", "键映射"],
+    ["command", "New command", "新建命令"],
+  ]) {
+    const button = createToolNode(
+      "button",
+      "morz-neovim-tools-segment",
+      tr(ctx, `tools.generator.mode.${modeValue}`, en, zh),
+    );
+    button.type = "button";
+    button.dataset.mode = modeValue;
+    button.setAttribute("role", "tab");
+    modeBar.append(button);
+    modeButtons[modeValue] = button;
+  }
+  generatorCard.append(modeBar);
+
+  const fieldId = `morz-neovim-tools-field-${++toolsFieldSequence}`;
+  const makeField = (labelNode, control) => {
+    const field = createToolNode("div", "morz-neovim-tools-field");
+    field.append(labelNode, control);
+    return field;
+  };
+  const firstLabel = createToolNode("span", "morz-neovim-tools-label");
+  firstLabel.id = `${fieldId}-key`;
+  const firstInput = createToolNode("input", "morz-neovim-tools-control");
+  firstInput.type = "text";
+  firstInput.spellcheck = false;
+  firstInput.autocomplete = "off";
+  firstInput.setAttribute("aria-labelledby", firstLabel.id);
+  const commandLabel = createToolNode(
+    "span",
+    "morz-neovim-tools-label",
+    tr(ctx, "tools.generator.command", "Morz command", "Morz 命令"),
+  );
+  commandLabel.id = `${fieldId}-command`;
+  const commandSelect = createToolNode("select", "morz-neovim-tools-control");
+  commandSelect.setAttribute("aria-labelledby", commandLabel.id);
+  const formGrid = createToolNode("div", "morz-neovim-tools-grid");
+  formGrid.append(
+    makeField(firstLabel, firstInput),
+    makeField(commandLabel, commandSelect),
+  );
+  generatorCard.append(formGrid);
+
+  const generatorHint = createToolNode("p", "morz-neovim-tools-hint");
+  generatorCard.append(generatorHint);
+
+  const outputHead = createToolNode("div", "morz-neovim-tools-output-head");
+  const outputLabel = createToolNode(
+    "span",
+    "morz-neovim-tools-label",
+    tr(ctx, "tools.generator.output", "Generated Lua", "生成的 Lua"),
+  );
+  const copyButton = createToolNode(
+    "button",
+    "morz-neovim-tools-btn morz-neovim-tools-btn-primary",
+    tr(ctx, "tools.generator.copy", "Copy Lua", "复制 Lua"),
+  );
+  copyButton.type = "button";
+  outputHead.append(outputLabel, copyButton);
+  const codeBlock = createToolNode("pre", "morz-neovim-tools-code");
+  const codeText = createToolNode("code");
+  codeBlock.append(codeText);
+  generatorCard.append(outputHead, codeBlock);
+  root.append(generatorCard);
+
+  let generatorMode = "mapping";
+  const generatorValues = { mapping: "", command: "" };
+  let commands = [];
+  let selectedCommandId = "";
+
+  const currentCommand = () =>
+    commands.find((command) => command.id === selectedCommandId) || null;
+
+  const currentGeneratedCode = () => {
+    const command = currentCommand();
+    if (!command) return "";
+    return generateMorzLuaConfig(generatorMode, generatorValues[generatorMode], command);
+  };
+
+  const updatePreview = () => {
+    const code = currentGeneratedCode();
+    codeText.textContent =
+      code ||
+      tr(
+        ctx,
+        "tools.generator.placeholder",
+        "Fill both fields and choose a command to generate Lua.",
+        "填写内容并选择命令后生成 Lua 配置。",
+      );
+    codeBlock.classList.toggle("is-empty", !code);
+    copyButton.disabled = !code;
+  };
+
+  const updateGeneratorMode = () => {
+    for (const [value, button] of Object.entries(modeButtons)) {
+      const active = value === generatorMode;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
     }
-
-    if (state.shortcutConfigError) {
-      const error = document.createElement("p");
-      error.style.color = "var(--text-error, #d14)";
-      error.textContent = state.shortcutConfigError;
-      box.append(error);
-    }
-
-    const list = document.createElement("ul");
-    if (state.neovimShortcuts.length === 0) {
-      const item = document.createElement("li");
-      item.textContent = tr(ctx, "panel.shortcuts.empty", "No overrides", "没有覆盖项");
-      list.append(item);
+    if (generatorMode === "command") {
+      firstLabel.textContent = tr(ctx, "tools.generator.newCommand", "New command name", "新命令名称");
+      firstInput.placeholder = "MyCommand";
+      generatorHint.textContent = tr(
+        ctx,
+        "tools.generator.commandHint",
+        "The first letter is capitalised automatically; the generated command calls morz_command(id).",
+        "首字母会自动大写；生成的命令通过 morz_command(id) 执行 Morz 命令。",
+      );
     } else {
-      for (const entry of state.neovimShortcuts) {
-        const item = document.createElement("li");
-        const label = document.createElement("code");
-        label.textContent = formatShortcut(entry);
-        item.append(label, " ");
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.textContent = tr(ctx, "panel.shortcuts.remove", "Remove", "删除");
-        remove.onclick = () => {
-          const next = state.neovimShortcuts.filter(
-            (candidate) =>
-              !(candidate.id === entry.id && (!candidate.modes && !entry.modes
-                ? true
-                : candidate.modes && entry.modes && candidate.modes.join(",") === entry.modes.join(","))),
-          );
-          saveShortcutList(ctx, next).then(render).catch(() => {});
-        };
-        item.append(remove);
-        list.append(item);
+      firstLabel.textContent = tr(
+        ctx,
+        "tools.generator.keySequence",
+        "Neovim key sequence",
+        "Neovim 键序列",
+      );
+      firstInput.placeholder = "<leader>p";
+      generatorHint.textContent = tr(
+        ctx,
+        "tools.generator.mappingHint",
+        "Generates a normal-mode vim.keymap.set(...) snippet.",
+        "生成普通模式 n 的 vim.keymap.set(...) 配置。",
+      );
+    }
+    firstInput.value = generatorValues[generatorMode];
+    updatePreview();
+  };
+
+  const refreshCommands = () => {
+    commands = listMorzCommandsForTools(ctx);
+    const previous = commandSelect.value || selectedCommandId;
+    while (commandSelect.firstChild) commandSelect.removeChild(commandSelect.firstChild);
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = commands.length
+      ? tr(ctx, "tools.generator.chooseCommand", "Select a Morz command…", "选择 Morz 命令…")
+      : tr(ctx, "tools.generator.noCommands", "No Morz commands available", "当前没有可用的 Morz 命令");
+    commandSelect.append(placeholder);
+    for (const command of commands) {
+      const option = document.createElement("option");
+      option.value = command.id;
+      const name = typeof command.name === "string" && command.name ? command.name : command.id;
+      option.textContent = name === command.id ? command.id : `${name} — ${command.id}`;
+      commandSelect.append(option);
+    }
+    if (previous && commands.some((command) => command.id === previous)) {
+      commandSelect.value = previous;
+      selectedCommandId = previous;
+    } else {
+      commandSelect.value = "";
+      selectedCommandId = "";
+    }
+    updatePreview();
+  };
+
+  for (const [value, button] of Object.entries(modeButtons)) {
+    button.addEventListener("click", () => {
+      generatorMode = value;
+      updateGeneratorMode();
+    });
+  }
+  firstInput.addEventListener("input", () => {
+    let value = firstInput.value;
+    if (generatorMode === "command") {
+      const next = capitalizeFirstLetter(value);
+      if (next !== value) {
+        const position = firstInput.selectionStart;
+        firstInput.value = next;
+        if (typeof firstInput.setSelectionRange === "function") {
+          const caret = Math.max(1, Math.min(next.length, position == null ? next.length : position));
+          firstInput.setSelectionRange(caret, caret);
+        }
+        value = next;
       }
     }
-    box.append(list);
-
-    const note = document.createElement("p");
-    note.style.opacity = "0.7";
-    note.textContent = tr(
-      ctx,
-      "panel.shortcuts.note",
-      "Recorded keys are written as Neovim notation. Built-in defaults <C-z>, <C-y> and <A-f4> are always active and cannot be removed here.",
-      "录制的键会写成 Neovim 记法。内置默认项 <C-z>、<C-y>、<A-f4> 始终生效，不能在这里删除。",
-    );
-    box.append(note);
-  };
-  render();
-  return box;
-}
-
-function renderPanel(ctx) {
-  const state = activeState;
-  const box = document.createElement("div");
-  box.className = "morz-neovim-panel";
-  const title = document.createElement("h3");
-  title.textContent = tr(ctx, "panel.title", "Neovim integration", "Neovim 集成");
-  box.append(title);
-
-  const list = document.createElement("dl");
-  const addRow = (label, value) => {
-    const dt = document.createElement("dt");
-    dt.textContent = label;
-    const dd = document.createElement("dd");
-    dd.textContent = value;
-    list.append(dt, dd);
-  };
-  addRow(
-    tr(ctx, "panel.tools", "Tool runtime", "工具运行时"),
-    state.launcher.available ? tr(ctx, "panel.available", "available", "可用") : tr(ctx, "panel.missing", "missing", "缺失"),
-  );
-  addRow(
-    tr(ctx, "panel.tool", "Neovim tool", "Neovim 工具"),
-    state.toolInfo ? `${state.toolInfo.version} (${state.toolInfo.source})` : tr(ctx, "panel.notLoaded", "not loaded", "未加载"),
-  );
-  addRow(
-    tr(ctx, "panel.nvim", "Neovim", "Neovim"),
-    state.nvimVersion
-      ? `${state.nvimVersion.major}.${state.nvimVersion.minor}.${state.nvimVersion.patch}`
-      : tr(ctx, "panel.notConnected", "not connected", "未连接"),
-  );
-  addRow(tr(ctx, "panel.session", "Session", "会话"), state.client ? tr(ctx, "panel.running", "running", "运行中") : tr(ctx, "panel.stopped", "stopped", "未运行"));
-  addRow(
-    tr(ctx, "panel.eventBridge", "Mode/cursor events", "模式/光标事件"),
-    state.client
-      ? state.client.eventBridgeInstalled
-        ? tr(ctx, "panel.eventBridge.autocmd", "autocmd bridge", "autocmd 事件桥")
-        : tr(ctx, "panel.eventBridge.poll", "polling fallback", "轮询回退")
-      : tr(ctx, "panel.notConnected", "not connected", "未连接"),
-  );
-  addRow(
-    tr(ctx, "panel.changes", "Editor changes", "编辑器变更"),
-    state.incrementalChanges
-      ? tr(ctx, "panel.changes.incremental", "incremental (changes)", "增量（changes）")
-      : tr(ctx, "panel.changes.diff", "debounced diff", "防抖全文 diff"),
-  );
-  addRow(
-    tr(ctx, "panel.quickPick", "Command palette", "命令面板"),
-    state.client?.hasQuickPick
-      ? tr(ctx, "panel.quickPick.on", "quickPick", "quickPick")
-      : tr(ctx, "panel.quickPick.off", "legacy cmdline", "旧命令行"),
-  );
-  addRow(
-    tr(ctx, "panel.views", "Visible views", "可见视图"),
-    state.client
-      ? state.client.multiView
-        ? String(state.client.viewStates.size)
-        : tr(ctx, "panel.views.single", "single-view fallback", "单视图回退")
-      : "0",
-  );
-  addRow(
-    tr(ctx, "panel.buffers", "Neovim buffers", "Neovim buffer"),
-    state.client ? String(state.client.buffers.size) : "0",
-  );
-  const stream = state.client?.rpc?.streamInfo?.() || state.stream;
-  if (stream) {
-    const parts = [`seq ${stream.sequence}`, `gaps ${stream.gaps}`];
-    if (stream.queuedBytes != null) parts.push(`queued ${stream.queuedBytes}B`);
-    if (stream.droppedChunks) parts.push(`dropped ${stream.droppedChunks}`);
-    if (stream.exit) parts.push(`exit ${stream.exit.reason}`);
-    addRow(tr(ctx, "panel.stream", "Tool stream", "工具流"), parts.join(" · "));
-  }
-  if (state.client?.lastEvent) {
-    addRow(
-      tr(ctx, "panel.lastEvent", "Last Neovim event", "最近 Neovim 事件"),
-      state.client.lastEvent,
-    );
-  }
-  addRow(tr(ctx, "panel.mode", "Editor mode", "编辑器模式"), modeLabel(ctx, detectMode(ctx)));
-  addRow(
-    tr(ctx, "panel.cursor", "Cursor shape", "光标形状"),
-    state.settings.followGuicursor && state.client?.guicursorStyle
-      ? `${state.client.guicursorStyle} (guicursor)`
-      : tr(ctx, "panel.cursor.settings", "plugin settings", "插件设置"),
-  );
-  if (state.client) {
-    addRow(
-      tr(ctx, "panel.guicursor", "guicursor data", "guicursor 数据"),
-      `redraw ${state.client.redrawCount} · info ${state.client.modeInfoSets} · ${
-        state.client.cursorStyleEnabled ? "on" : "off"
-      }${state.client.guicursorStyle ? ` · ${state.client.guicursorStyle}` : ""}`,
-    );
-    addRow(
-      tr(ctx, "panel.flash", "Flash labels", "Flash 标签"),
-      !state.settings.flashLabels
-        ? tr(ctx, "panel.off", "off", "关闭")
-        : state.client.flashNs == null
-          ? tr(ctx, "panel.flash.waiting", "waiting for namespace", "等待命名空间")
-          : `ns ${state.client.flashNs}${
-              state.client.flashNamespaceName ? ` (${state.client.flashNamespaceName})` : ""
-            } · ${state.client.flashItems?.labels.length || 0} / ${
-              state.client.flashItems?.ranges.length || 0
-            }`,
-    );
-  }
-  addRow(tr(ctx, "panel.source", "Source active", "源码模式激活"), isSourceActive(ctx) ? tr(ctx, "panel.yes", "yes", "是") : tr(ctx, "panel.no", "no", "否"));
-  addRow(tr(ctx, "panel.morzFlag", "vim.g.morz", "vim.g.morz"), state.morzFlag == null ? tr(ctx, "panel.unknown", "not checked", "未检查") : String(state.morzFlag));
-  if (state.lastError) addRow(tr(ctx, "panel.lastError", "Last error", "最近错误"), state.lastError);
-  if (state.stderr) addRow(tr(ctx, "panel.stderr", "Neovim stderr", "Neovim stderr"), state.stderr);
-  if (state.client) {
-    let dirty = null;
+    generatorValues[generatorMode] = value;
+    updatePreview();
+  });
+  commandSelect.addEventListener("change", () => {
+    selectedCommandId = commandSelect.value;
+    updatePreview();
+  });
+  copyButton.addEventListener("click", async () => {
+    const code = currentGeneratedCode();
+    if (!code) return;
     try {
-      dirty = typeof ctx.active?.isDirty === "function" ? !!ctx.active.isDirty() : null;
-    } catch {
-      dirty = null;
+      if (typeof ctx.ui.copy === "function") await ctx.ui.copy(code);
+      else if (typeof navigator !== "undefined" && navigator.clipboard) {
+        await navigator.clipboard.writeText(code);
+      }
+      ctx.ui.notice(
+        tr(ctx, "tools.generator.copied", "Copied Lua config.", "已复制 Lua 配置。"),
+        { timeout: 2500 },
+      );
+    } catch (error) {
+      notifyError(ctx, "notice.copyFailed", "Failed to copy", "复制失败", error);
     }
-    addRow(
-      tr(ctx, "panel.document", "Document", "文档"),
-      dirty == null
-        ? tr(ctx, "panel.unknown", "unknown", "未知")
-        : dirty
-          ? tr(ctx, "panel.unsaved", "unsaved", "未保存")
-          : tr(ctx, "panel.saved", "saved", "已保存"),
-    );
-    if (state.lastSave) {
-      addRow(
-        tr(ctx, "panel.lastSave", "Last save", "最近保存"),
-        `${state.lastSave.path || ""} v${state.lastSave.version} (${state.lastSave.source})`,
+  });
+
+  // Shortcut list editors ---------------------------------------------------
+  const listsGrid = createToolNode("div", "morz-neovim-tools-grid morz-neovim-tools-lists");
+  const listCards = [];
+
+  const currentShortcutValue = (key) => {
+    const value = activeState?.settings?.[key] ?? DEFAULTS[key] ?? "";
+    return typeof value === "string" ? value : "";
+  };
+
+  const stopAllRecording = () => {
+    for (const card of listCards) card.stopRecording();
+  };
+
+  async function writeShortcutLines(key, lines) {
+    const value = lines.join("\n");
+    const previous = activeState?.settings?.[key];
+    if (activeState) {
+      activeState.settings = { ...activeState.settings, [key]: value };
+      applyShortcutConfig(activeState);
+    }
+    refreshShortcutCards();
+    try {
+      await ctx.settings.set({ [key]: value });
+    } catch (error) {
+      if (activeState && previous !== undefined) {
+        activeState.settings = { ...activeState.settings, [key]: previous };
+        applyShortcutConfig(activeState);
+      }
+      refreshShortcutCards();
+      notifyError(
+        ctx,
+        "notice.shortcutSave",
+        "Failed to save shortcut list",
+        "保存快捷键列表失败",
+        error,
       );
     }
   }
-  box.append(list);
 
-  const logNote = document.createElement("p");
-  logNote.textContent = tr(
-    ctx,
-    "panel.logs",
-    "Logs are written to the WebView console ([morz-neovim] …).",
-    "日志输出到 WebView 控制台（[morz-neovim] …）。",
-  );
-  logNote.style.marginTop = "12px";
-  logNote.style.opacity = "0.7";
-  box.append(logNote);
-  box.append(renderShortcutEditor(ctx));
-
-  const requirementsTitle = document.createElement("h4");
-  requirementsTitle.textContent = tr(ctx, "panel.requirements", "Runtime contract", "运行时契约");
-  box.append(requirementsTitle);
-  const requirements = document.createElement("ul");
-  for (const [en, zh] of [
-    ["ctx.tools.get(\"neovim\")", "ctx.tools.get(\"neovim\")"],
-    ["tool.spawn(args)", "tool.spawn(args)"],
-    ["msgpack-RPC in main.js", "main.js 内实现 msgpack-RPC"],
-    ["ctx.editor.onViewChange(cb)", "ctx.editor.onViewChange(cb)"],
-    ["vim.g.morz set by --cmd", "宿主通过 --cmd 设置 vim.g.morz"],
-  ]) {
-    const li = document.createElement("li");
-    li.textContent = tr(ctx, `panel.api.${en}`, en, zh);
-    requirements.append(li);
+  function refreshShortcutCards() {
+    for (const card of listCards) card.refresh();
   }
-  box.append(requirements);
 
-  const note = document.createElement("p");
-  note.textContent = tr(
-    ctx,
-    "panel.contract",
-    "See docs/PLUGIN-TOOLS-CONTRACT.md for the frozen tool runtime contract.",
-    "冻结的工具运行时契约见 docs/PLUGIN-TOOLS-CONTRACT.md。",
+  const makeShortcutCard = (spec) => {
+    const card = createToolNode("section", `morz-neovim-tools-card morz-neovim-tools-card-${spec.tone}`);
+    const head = createToolNode("div", "morz-neovim-tools-card-head");
+    const titleWrap = createToolNode("div", "morz-neovim-tools-card-title-wrap");
+    const titleRow = createToolNode("div", "morz-neovim-tools-title-row");
+    const title = createToolNode("h3", "morz-neovim-tools-title", spec.title);
+    const count = createToolNode("span", "morz-neovim-tools-badge", "0");
+    titleRow.append(title, count);
+    titleWrap.append(
+      titleRow,
+      createToolNode("p", "morz-neovim-tools-subtitle", spec.subtitle),
+    );
+    head.append(titleWrap);
+    card.append(head);
+
+    const actions = createToolNode("div", "morz-neovim-tools-actions");
+    const recordButton = createToolNode(
+      "button",
+      "morz-neovim-tools-btn morz-neovim-tools-record",
+      tr(ctx, "tools.list.record", "Record shortcut", "录入快捷键"),
+    );
+    recordButton.type = "button";
+    recordButton.setAttribute("aria-pressed", "false");
+    const clearInvalidButton = createToolNode(
+      "button",
+      "morz-neovim-tools-btn morz-neovim-tools-btn-danger",
+      tr(ctx, "tools.list.clearInvalid", "Remove invalid", "删除无效项"),
+    );
+    clearInvalidButton.type = "button";
+    actions.append(recordButton, clearInvalidButton);
+    card.append(actions);
+
+    if (spec.key === "keepInMorzKeys") {
+      card.append(
+        createToolNode(
+          "p",
+          "morz-neovim-tools-hint",
+          tr(
+            ctx,
+            "tools.list.builtinBlacklist",
+            "Built-in default (immutable): <A-f4>.",
+            "内置默认项（不可删除）：<A-f4>。",
+          ),
+        ),
+      );
+    }
+
+    const listElement = createToolNode("div", "morz-neovim-tools-shortcut-list");
+    card.append(listElement);
+
+    let recording = false;
+    const stopRecording = () => {
+      if (!recording) return;
+      recording = false;
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("keydown", onKeyDown, true);
+        window.removeEventListener("pointerdown", onPointerDown, true);
+      }
+      card.classList.remove("is-recording");
+      recordButton.classList.remove("is-recording");
+      recordButton.setAttribute("aria-pressed", "false");
+      recordButton.textContent = tr(ctx, "tools.list.record", "Record shortcut", "录入快捷键");
+    };
+    const onPointerDown = (event) => {
+      if (event.target !== root && typeof root.contains === "function" && !root.contains(event.target)) {
+        stopRecording();
+      }
+    };
+    const onKeyDown = (event) => {
+      if (event.repeat) return;
+      if (MODIFIER_KEYS.has(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+      if (
+        event.key === "Escape" &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        !event.shiftKey
+      ) {
+        stopRecording();
+        return;
+      }
+      const descriptor = descriptorFromEvent(event);
+      if (!descriptor) return;
+      const notation = descriptorNotation(descriptor);
+      stopRecording();
+      const lines = shortcutEditorLines(currentShortcutValue(spec.key));
+      if (!lines.includes(notation)) {
+        lines.push(notation);
+        void writeShortcutLines(spec.key, lines);
+      }
+    };
+
+    recordButton.addEventListener("click", () => {
+      if (recording) {
+        stopRecording();
+        return;
+      }
+      stopAllRecording();
+      recording = true;
+      card.classList.add("is-recording");
+      recordButton.classList.add("is-recording");
+      recordButton.setAttribute("aria-pressed", "true");
+      recordButton.textContent = tr(
+        ctx,
+        "tools.list.recording",
+        "Press shortcut… (Esc cancels)",
+        "请按快捷键…（Esc 取消）",
+      );
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("keydown", onKeyDown, true);
+        window.addEventListener("pointerdown", onPointerDown, true);
+      }
+    });
+
+    clearInvalidButton.addEventListener("click", () => {
+      const lines = shortcutEditorLines(currentShortcutValue(spec.key));
+      const validLines = lines.filter(
+        (line, index) => validateShortcutLine(line, index + 1, spec.source).valid,
+      );
+      if (validLines.length !== lines.length) void writeShortcutLines(spec.key, validLines);
+    });
+
+    const refresh = () => {
+      const lines = shortcutEditorLines(currentShortcutValue(spec.key));
+      const checks = lines.map((line, index) =>
+        validateShortcutLine(line, index + 1, spec.source),
+      );
+      const invalidCount = checks.filter((check) => !check.valid).length;
+      count.textContent = String(lines.length);
+      clearInvalidButton.disabled = invalidCount === 0;
+      clearInvalidButton.hidden = invalidCount === 0;
+      clearInvalidButton.textContent =
+        tr(ctx, "tools.list.clearInvalid", "Remove invalid", "删除无效项") +
+        (invalidCount ? ` (${invalidCount})` : "");
+      while (listElement.firstChild) listElement.removeChild(listElement.firstChild);
+      if (!lines.length) {
+        listElement.append(
+          createToolNode(
+            "div",
+            "morz-neovim-tools-empty",
+            tr(ctx, "tools.list.empty", "No shortcuts yet.", "还没有快捷键。"),
+          ),
+        );
+        return;
+      }
+      lines.forEach((line, index) => {
+        const check = checks[index];
+        const row = createToolNode(
+          "div",
+          `morz-neovim-tools-shortcut${check.valid ? "" : " is-invalid"}`,
+        );
+        row.append(createToolNode("code", "morz-neovim-tools-shortcut-key", line));
+        if (!check.valid) {
+          const reason = createToolNode(
+            "span",
+            "morz-neovim-tools-shortcut-reason",
+            check.error === "syntax"
+              ? tr(ctx, "tools.list.invalidSyntax", "Invalid syntax", "语法错误")
+              : tr(ctx, "tools.list.unsupported", "Unsupported shortcut", "不支持的快捷键"),
+          );
+          if (check.detail) reason.title = check.detail;
+          row.append(reason);
+        }
+        const removeButton = createToolNode("button", "morz-neovim-tools-icon-btn", "×");
+        removeButton.type = "button";
+        removeButton.title = tr(ctx, "tools.list.remove", "Remove", "删除");
+        removeButton.setAttribute(
+          "aria-label",
+          `${tr(ctx, "tools.list.remove", "Remove", "删除")} ${line}`,
+        );
+        removeButton.addEventListener("click", () => {
+          const next = lines.slice();
+          next.splice(index, 1);
+          void writeShortcutLines(spec.key, next);
+        });
+        row.append(removeButton);
+        listElement.append(row);
+      });
+    };
+
+    listCards.push({ refresh, stopRecording });
+    return card;
+  };
+
+  listsGrid.append(
+    makeShortcutCard({
+      key: "sendToNeovimKeys",
+      source: "whitelist",
+      tone: "whitelist",
+      title: tr(ctx, "tools.list.whitelist.title", "Whitelist", "白名单"),
+      subtitle: tr(
+        ctx,
+        "tools.list.whitelist.subtitle",
+        "Shortcuts sent to Neovim",
+        "交给 Neovim 的快捷键",
+      ),
+    }),
+    makeShortcutCard({
+      key: "keepInMorzKeys",
+      source: "blacklist",
+      tone: "blacklist",
+      title: tr(ctx, "tools.list.blacklist.title", "Blacklist", "黑名单"),
+      subtitle: tr(
+        ctx,
+        "tools.list.blacklist.subtitle",
+        "Shortcuts kept in Morz",
+        "留给 Morz 的快捷键",
+      ),
+    }),
   );
-  note.style.marginTop = "12px";
-  note.style.opacity = "0.7";
-  box.append(note);
-  return box;
+  root.append(listsGrid);
+
+  refreshCommands();
+  updateGeneratorMode();
+  refreshShortcutCards();
+
+  if (activeState) {
+    activeState.toolsPanel = {
+      refreshCommands,
+      refreshShortcuts: refreshShortcutCards,
+      stopRecording: stopAllRecording,
+    };
+  }
+  return root;
 }
 
 // ---------------------------------------------------------------------------
@@ -6166,12 +7306,10 @@ async function connect(ctx, reason = "manual") {
       const tool = await state.launcher.get(TOOL_ID);
       if (activeState !== state || !state.settings.enabled) return false;
       state.tool = tool;
-      state.toolInfo = { version: tool.version, source: tool.source };
       client = await NeovimClient.start(ctx, tool, state.settings, (update) => {
         if (activeState !== state) return;
         state.mode = update.mode || "normal";
         state.nvimVersion = update.nvimVersion || state.nvimVersion;
-        state.stderr = update.stderr || state.stderr;
         state.stream = update.stream || state.stream;
         state.eventBridge = !!update.eventBridge;
         state.guicursorStyle = update.guicursorStyle || null;
@@ -6188,13 +7326,6 @@ async function connect(ctx, reason = "manual") {
       state.mode = "normal";
       syncRootClasses(ctx);
       await client.setActive(isSourceActive(ctx));
-      const value = await client.rpc.request("nvim_get_var", ["morz"]).catch(() => null);
-      if (activeState !== state || !state.settings.enabled) {
-        state.client = null;
-        await client.dispose();
-        return false;
-      }
-      state.morzFlag = value;
       refreshStatus();
       return true;
     } catch (error) {
@@ -6230,11 +7361,8 @@ async function disconnect(ctx, reason = "manual") {
   state.mode = "normal";
   state.autoConnectBlocked = true;
   state.nvimVersion = null;
-  state.morzFlag = null;
-  state.stderr = "";
   state.stream = null;
   state.eventBridge = false;
-  state.lastSave = null;
   state.guicursorStyle = null;
   state.cursorStyleEnabled = false;
   if (client) {
@@ -6407,14 +7535,26 @@ function scheduleSync(ctx) {
   if (!state) return;
   if (!state.scheduleSyncFn) {
     state.scheduleSyncFn = ctx.timers.debounce(() => {
+      if (!activeState) return;
       syncMode(ctx);
-      if (activeState?.client) {
-        activeState.client.syncTarget().catch((error) => {
+      watchEditorDom(ctx);
+      const current = activeState;
+      if (!current) return;
+      const mode = detectMode(ctx);
+      const readingNow = isReading(ctx) || mode === "reading";
+      const signature = [
+        mode,
+        readingNow ? 1 : 0,
+        current.ctx?.active?.path?.() || "",
+        current.client?.active ? 1 : 0,
+      ].join("\u0000");
+      if (current.client && signature !== current.lastSyncTargetSignature) {
+        current.lastSyncTargetSignature = signature;
+        current.client.syncTarget().catch((error) => {
           if (activeState) activeState.lastError = errorText(error);
           refreshStatus();
         });
       }
-      watchEditorDom(ctx);
     }, 40);
   }
   state.scheduleSyncFn();
@@ -6422,19 +7562,27 @@ function scheduleSync(ctx) {
 
 function watchEditorDom(ctx) {
   const state = activeState;
-  state.domObserver?.disconnect?.();
-  state.domObserver = null;
-  if (typeof MutationObserver === "undefined") return;
   let view = null;
   try {
     view = ctx.editor.view();
   } catch {
+    view = null;
+  }
+  if (!view || !view.dom) {
+    state.domObserver?.disconnect?.();
+    state.domObserver = null;
+    state.domObserverTarget = null;
     return;
   }
-  if (!view || !view.dom) return;
+  if (state.domObserver && state.domObserverTarget === view.dom) return;
+  state.domObserver?.disconnect?.();
+  state.domObserver = null;
+  state.domObserverTarget = null;
+  if (typeof MutationObserver === "undefined") return;
   const observer = new MutationObserver(() => scheduleSync(ctx));
   observer.observe(view.dom, { attributes: true, attributeFilter: ["class"] });
   state.domObserver = observer;
+  state.domObserverTarget = view.dom;
 }
 
 function watchViewChanges(ctx) {
@@ -6446,6 +7594,7 @@ function watchViewChanges(ctx) {
     const onFocus = () => {
       scheduleSync(ctx);
       activeState?.client?.refreshCaretBlink();
+      activeState?.client?.refreshHostUndoRedoShortcuts?.();
     };
     // focusout runs before activeElement settles on the next target; defer so
     // the class reflects the final focus owner instead of the editor.
@@ -6464,6 +7613,7 @@ function watchViewChanges(ctx) {
     const onWindowFocus = (event) => {
       windowFocused = event.type === "focus";
       activeState?.client?.refreshCaretBlink();
+      activeState?.client?.refreshHostUndoRedoShortcuts?.();
     };
     window.addEventListener("focus", onWindowFocus);
     window.addEventListener("blur", onWindowFocus);
@@ -6523,24 +7673,17 @@ async function activate(ctx) {
     launcher: createToolLauncher(ctx),
     client: null,
     tool: null,
-    toolInfo: null,
     status: "idle",
     mode: "normal",
     nvimVersion: null,
-    morzFlag: null,
     lastError: "",
-    stderr: "",
     stream: null,
     eventBridge: false,
-    lastSave: null,
     guicursorStyle: null,
     cursorStyleEnabled: false,
     starting: null,
     autoConnectBlocked: false,
     commandBusy: false,
-    recording: false,
-    stopRecording: null,
-    neovimShortcuts: [],
     shortcutConfig: null,
     shortcutConfigError: "",
     lastShortcutConfigError: "",
@@ -6549,6 +7692,7 @@ async function activate(ctx) {
     style: null,
     domObserver: null,
     scheduleSyncFn: null,
+    toolsPanel: null,
     disposers: [],
     onSessionError: (error) => {
       state.lastError = errorText(error);
@@ -6574,24 +7718,46 @@ async function activate(ctx) {
     id: "status",
     text: () => statusLabel(ctx),
     title: tr(ctx, "status.title", "Morz Neovim status", "Morz Neovim 状态"),
-    onClick: () => ctx.ui.openPanel(PANEL_ID),
   });
 
   const disposers = state.disposers;
-  disposers.push(
-    ctx.ui.panel({
-      id: PANEL_ID,
-      name: tr(ctx, "panel.name", "Neovim diagnostics", "Neovim 诊断"),
-      icon: '<path d="M4 6h16M4 12h10M4 18h7"/>',
-      render: () => renderPanel(ctx),
-    }),
-  );
   for (const [id, en, zh, run] of [
     ["start", "Neovim: start", "Neovim：启动", () => commandStart(ctx)],
     ["stop", "Neovim: stop", "Neovim：停止", () => commandStop(ctx)],
     ["reload", "Neovim: reload", "Neovim：重启", () => commandReload(ctx)],
+    [
+      "tools",
+      "Neovim: tools",
+      "Neovim：工具",
+      () => {
+        if (typeof ctx.ui.openPanel === "function") {
+          ctx.ui.openPanel(TOOLS_PANEL_ID);
+        } else {
+          ctx.ui.notice(
+            tr(
+              ctx,
+              "notice.panelUnavailable",
+              "This host does not support Neovim tools panel.",
+              "当前宿主不支持 Neovim 工具面板。",
+            ),
+            { kind: "error", timeout: 6000 },
+          );
+        }
+        return true;
+      },
+    ],
   ]) {
     disposers.push(ctx.ui.command({ id, name: tr(ctx, `command.${id}`, en, zh), run }));
+  }
+  if (typeof ctx.ui.panel === "function") {
+    disposers.push(
+      ctx.ui.panel({
+        id: TOOLS_PANEL_ID,
+        name: tr(ctx, "panel.tools.name", "Neovim tools", "Neovim 工具"),
+        icon: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+        render: () => renderNeovimToolsPanel(ctx),
+      }),
+    );
   }
 
   ctx.settings.defineSchema([
@@ -6599,6 +7765,7 @@ async function activate(ctx) {
       key: "enabled",
       label: tr(ctx, "settings.enabled", "Enable Neovim integration", "启用 Neovim 集成"),
       type: "boolean",
+      value: DEFAULTS.enabled,
       help: tr(ctx, "settings.enabled.help", "Turn the plugin off without uninstalling it.", "关闭插件，但不用卸载。"),
     },
     {
@@ -6606,11 +7773,12 @@ async function activate(ctx) {
       label: tr(ctx, "settings.sendToNeovimKeys", "Keys sent to Neovim (whitelist)", "交给 Neovim 的快捷键（白名单）"),
       type: "textarea",
       rows: 6,
+      value: DEFAULTS.sendToNeovimKeys,
       help: tr(
         ctx,
         "settings.sendToNeovimKeys.help",
-        "One key per line in Neovim notation, e.g. <C-r> or <A-j>. Optional mode prefix: n:, i:, v:, V:, s:, o:, R:; combine with commas, e.g. i,v:<C-n>. No prefix means all modes. Multi-key sequences, <Leader>, <Plug> and <SID> are not supported. Built-in defaults (immutable): <C-z>, <C-y>.",
-        "每行一个 Neovim 记法按键，例如 <C-r> 或 <A-j>。可选模式前缀：n:、i:、v:、V:、s:、o:、R:；可用逗号组合，例如 i,v:<C-n>。无前缀表示所有模式。不支持多键序列、<Leader>、<Plug>、<SID>。内置默认项（不可编辑）：<C-z>、<C-y>。",
+        "One key per line in Neovim notation, e.g. <C-r> or <A-j>. Optional mode prefix: n:, i:, v:, V:, s:, o:, R:; combine with commas, e.g. i,v:<C-n>. No prefix means all modes. Multi-key sequences, <Leader>, <Plug> and <SID> are not supported. No built-in entries are added; Morz undo/redo shortcuts are detected from the current Morz bindings and consumed in source mode.",
+        "每行一个 Neovim 记法按键，例如 <C-r> 或 <A-j>。可选模式前缀：n:、i:、v:、V:、s:、o:、R:；可用逗号组合，例如 i,v:<C-n>。无前缀表示所有模式。不支持多键序列、<Leader>、<Plug>、<SID>。不包含内置默认项；Morz 的撤销/重做快捷键会按当前绑定自动识别，并在源码模式下屏蔽。",
       ),
     },
     {
@@ -6618,22 +7786,12 @@ async function activate(ctx) {
       label: tr(ctx, "settings.keepInMorzKeys", "Keys kept in Morz (blacklist)", "留给 Morz 的快捷键（黑名单）"),
       type: "textarea",
       rows: 6,
+      value: DEFAULTS.keepInMorzKeys,
       help: tr(
         ctx,
         "settings.keepInMorzKeys.help",
-        "One key per line in the same format as the whitelist. These keys never reach Neovim. Built-in default (immutable): <A-f4>.",
-        "每行一个按键，格式与白名单相同。这些键不会发送给 Neovim。内置默认项（不可编辑）：<A-f4>。",
-      ),
-    },
-    {
-      key: "neovimOwnsInsertKeys",
-      label: tr(ctx, "settings.neovimOwnsInsertKeys", "Let Neovim handle insert-mode keys", "插入模式按键交给 Neovim"),
-      type: "boolean",
-      help: tr(
-        ctx,
-        "settings.neovimOwnsInsertKeys.help",
-        "When enabled, every insert-mode key that is not a host shortcut or blacklisted key is sent to Neovim. Typing stays responsive; Neovim becomes the source of truth for insert-mode text.",
-        "启用后，插入模式下除宿主快捷键和黑名单之外的按键都会发送给 Neovim。打字仍然可响应；插入模式的文本以 Neovim 为准。",
+        "One shortcut per line in the same format as the whitelist. Only shortcuts are kept (Ctrl/Alt/Meta, F1-F24, or Shift+special key); plain keys such as x are ignored. Matching shortcuts are passed through to Morz and never reach Neovim. Built-in default (immutable): <A-f4>.",
+        "每行一个快捷键，格式与白名单相同。只识别快捷键（Ctrl/Alt/Meta、F1-F24 或 Shift+特殊键）；像 x 这样的普通字符会被忽略。命中的快捷键会放行给 Morz，永远不会到达 Neovim。内置默认项（不可编辑）：<A-f4>。",
       ),
     },
     {
@@ -6642,6 +7800,7 @@ async function activate(ctx) {
       type: "number",
       min: 0,
       max: 60000,
+      value: DEFAULTS.rpcQueueTimeout,
       help: tr(
         ctx,
         "settings.rpcQueueTimeout.help",
@@ -6654,6 +7813,7 @@ async function activate(ctx) {
       label: tr(ctx, "settings.extraArgs", "Extra Neovim arguments", "额外 Neovim 参数"),
       type: "textarea",
       rows: 2,
+      value: DEFAULTS.extraArgs,
       help: tr(
         ctx,
         "settings.extraArgs.help",
@@ -6665,12 +7825,14 @@ async function activate(ctx) {
       key: "forceCodeFont",
       label: tr(ctx, "settings.forceCodeFont", "Use code font for source mode", "源码模式使用代码字体"),
       type: "boolean",
+      value: DEFAULTS.forceCodeFont,
       help: tr(ctx, "settings.forceCodeFont.help", "Scoped to source mode only; live preview and reading mode are untouched.", "仅作用于源码模式，实时预览与阅读模式不受影响。"),
     },
     {
       key: "followGuicursor",
       label: tr(ctx, "settings.followGuicursor", "Follow Neovim guicursor", "跟随 Neovim guicursor"),
       type: "boolean",
+      value: DEFAULTS.followGuicursor,
       help: tr(
         ctx,
         "settings.followGuicursor.help",
@@ -6682,6 +7844,7 @@ async function activate(ctx) {
       key: "relativeLineNumbers",
       label: tr(ctx, "settings.relativeLineNumbers", "Relative line numbers", "相对行号"),
       type: "boolean",
+      value: DEFAULTS.relativeLineNumbers,
       help: tr(
         ctx,
         "settings.relativeLineNumbers.help",
@@ -6693,23 +7856,26 @@ async function activate(ctx) {
       key: "showNeovimMessages",
       label: tr(ctx, "settings.showNeovimMessages", "Show Neovim messages as notices", "用通知显示 Neovim 消息"),
       type: "boolean",
+      value: DEFAULTS.showNeovimMessages,
       help: tr(
         ctx,
         "settings.showNeovimMessages.help",
-        "Forward msg_show events to Morz notices. Long output stays in the diagnostics panel.",
-        "把 msg_show 事件转发为 Morz 通知；长输出保留在诊断面板。",
+        "Forward msg_show events to Morz notices. Long output goes to the WebView console.",
+        "把 msg_show 事件转发为 Morz 通知；长输出发送到 WebView 控制台。",
       ),
     },
     {
       key: "showStatus",
       label: tr(ctx, "settings.showStatus", "Show status bar item", "显示状态栏条目"),
       type: "boolean",
+      value: DEFAULTS.showStatus,
     },
     {
       key: "cursorNormal",
       label: tr(ctx, "settings.cursorNormal", "Cursor: normal mode", "光标：普通模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorNormal,
       help: tr(ctx, "settings.cursorNormal.help", "Shape used when Neovim is in normal mode.", "Neovim 普通模式下的光标形状。"),
     },
     {
@@ -6717,30 +7883,35 @@ async function activate(ctx) {
       label: tr(ctx, "settings.cursorInsert", "Cursor: insert mode", "光标：插入模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorInsert,
     },
     {
       key: "cursorVisual",
       label: tr(ctx, "settings.cursorVisual", "Cursor: visual mode", "光标：可视模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorVisual,
     },
     {
       key: "cursorVisualLine",
       label: tr(ctx, "settings.cursorVisualLine", "Cursor: visual-line mode", "光标：可视行模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorVisualLine,
     },
     {
       key: "cursorReplace",
       label: tr(ctx, "settings.cursorReplace", "Cursor: replace mode", "光标：替换模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorReplace,
     },
     {
       key: "cursorCmdline",
       label: tr(ctx, "settings.cursorCmdline", "Cursor: command-line mode", "光标：命令行模式"),
       type: "select",
       options: cursorOptions(ctx),
+      value: DEFAULTS.cursorCmdline,
     },
   ]);
 
@@ -6753,12 +7924,7 @@ async function activate(ctx) {
         notifyShortcutConfig(ctx, state);
         if (state.client) {
           state.client.settings = state.settings;
-          if (state.settings.flashLabels) {
-            state.client.startFlashPolling();
-          } else {
-            state.client.stopFlashPolling();
-            state.client.clearFlash();
-          }
+          state.client.startFlashPolling();
         }
         if (!state.commandBusy) {
           state.autoConnectBlocked = false;
@@ -6769,6 +7935,7 @@ async function activate(ctx) {
           }
         }
         syncRootClasses(ctx);
+        activeState?.toolsPanel?.refreshShortcuts?.();
         refreshStatus();
       } catch (error) {
         notifyError(ctx, "notice.settingsFailed", "Failed to apply settings", "应用设置失败", error);
@@ -6776,15 +7943,18 @@ async function activate(ctx) {
     }),
   );
   disposers.push(ctx.active.onPathChange(() => scheduleSync(ctx)));
-  if (typeof ctx.active.onSave === "function") {
-    disposers.push(
-      ctx.active.onSave((event) => {
-        const current = activeState;
-        if (!current) return;
-        current.lastSave = { ...event, at: Date.now() };
-        refreshStatus();
-      }),
-    );
+  if (typeof ctx.commands?.onChange === "function") {
+    try {
+      disposers.push(
+        ctx.commands.onChange(() => {
+          activeState?.client?.refreshHostUndoRedoShortcuts?.();
+          activeState?.client?.syncMorzCommandIds?.().catch(() => {});
+          activeState?.toolsPanel?.refreshCommands?.();
+        }),
+      );
+    } catch {
+      // Command registry events are optional on older hosts.
+    }
   }
   if (typeof ctx.ui.onViewModeChange === "function") {
     disposers.push(ctx.ui.onViewModeChange(() => scheduleSync(ctx)));
@@ -6826,13 +7996,18 @@ async function activate(ctx) {
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     const onGlobalKey = (event) => {
       const state = activeState;
-      if (!state || state.recording || !state.client) return;
+      if (!state || !state.client) return;
       if (!state.settings.enabled) return;
       if (!isSourceActive(ctx)) return;
       if (event.isComposing || event.defaultPrevented) return;
       if (state.client.composing) return;
       const view = ctx.editor.view();
       if (!view || view.composing || !editorHasFocus(view)) return;
+      try {
+        globalCheckedKeyEvents.add(event);
+      } catch {
+        // Synthetic or frozen event objects may reject WeakSet keys.
+      }
       const raw = state.client.rawMode;
       const mode = state.client.mode;
       if (isConflictingShortcut(state, event, raw, mode)) {
@@ -6841,7 +8016,13 @@ async function activate(ctx) {
         state.client.notifyShortcutConflict(event);
         return;
       }
-      if (!isWhitelistedShortcut(state, event, raw, mode)) return;
+      if (!isWhitelistedShortcut(state, event, raw, mode)) {
+        if (state.client.isHostUndoRedoShortcut(event)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
       const key = nvimKey(event);
       if (!key) return;
       event.preventDefault();
@@ -6855,6 +8036,47 @@ async function activate(ctx) {
   const cm = ctx.editor.cm || {};
   const { ViewPlugin, EditorView } = cm;
   if (ViewPlugin && EditorView && typeof ctx.editor.registerExtension === "function") {
+    const paintStates = new WeakMap();
+    const scheduleViewPaint = (view, isScroll) => {
+      let paint = paintStates.get(view);
+      if (!paint) {
+        paint = { frame: null, raf: false, scroll: false };
+        paintStates.set(view, paint);
+      }
+      if (isScroll) paint.scroll = true;
+      if (paint.frame !== null) return;
+      const run = () => {
+        paint.frame = null;
+        const checkCursor = paint.scroll;
+        paint.scroll = false;
+        const current = activeState;
+        if (!current) return;
+        applyRelativeLineNumbers(view);
+        if (!current.client) return;
+        current.client.repositionFlash();
+        if (checkCursor) current.client.scheduleCursorVisibleCheck(view);
+      };
+      if (typeof requestAnimationFrame === "function") {
+        paint.raf = true;
+        paint.frame = requestAnimationFrame(run);
+      } else {
+        paint.raf = false;
+        paint.frame = ctx.timers.setTimeout(run, 16);
+      }
+    };
+    const cancelViewPaint = (view) => {
+      const paint = paintStates.get(view);
+      if (!paint) return;
+      if (paint.frame !== null) {
+        if (paint.raf && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(paint.frame);
+        } else {
+          ctx.timers.clear?.(paint.frame);
+        }
+        paint.frame = null;
+      }
+      paintStates.delete(view);
+    };
     disposers.push(
       ctx.editor.registerExtension([
         ViewPlugin.fromClass(
@@ -6871,33 +8093,26 @@ async function activate(ctx) {
               };
               this.onCompositionStart = () => {
                 const state = activeState;
-                if (state?.client) {
-                  state.client.composing = true;
-                  state.client.beginIme(view);
-                }
+                if (!state?.client || !state.client.active || state.client.disposed) return;
+                if (!isSourceActive(ctx) || view !== ctx.editor.view()) return;
+                state.client.composing = true;
+                state.client.beginIme(view);
               };
               this.onCompositionEnd = () => {
                 const state = activeState;
-                if (state?.client) {
-                  state.client.composing = false;
-                  state.client.endIme(view);
-                }
+                if (!state?.client) return;
+                if (!state.client.composing && !state.client.ime) return;
+                state.client.composing = false;
+                state.client.endIme(view);
               };
               view.contentDOM.addEventListener("keydown", this.onKeydown, true);
               view.contentDOM.addEventListener("compositionstart", this.onCompositionStart, true);
               view.contentDOM.addEventListener("compositionend", this.onCompositionEnd, true);
-              this.onScroll = () => {
-                applyRelativeLineNumbers(view);
-                const state = activeState;
-                if (state?.client) {
-                  state.client.repositionFlash();
-                  state.client.renderVisualCaret();
-                  state.client.scheduleCursorVisibleCheck(view);
-                }
-              };
+              this.onScroll = () => scheduleViewPaint(view, true);
               view.scrollDOM.addEventListener("scroll", this.onScroll, { passive: true });
             }
             destroy() {
+              cancelViewPaint(this.view);
               this.view.contentDOM.removeEventListener("keydown", this.onKeydown, true);
               this.view.contentDOM.removeEventListener("compositionstart", this.onCompositionStart, true);
               this.view.contentDOM.removeEventListener("compositionend", this.onCompositionEnd, true);
@@ -6907,26 +8122,15 @@ async function activate(ctx) {
         ),
         EditorView.updateListener.of((update) => {
           const state = activeState;
-          if (
+          const visualUpdate =
             update.docChanged ||
             update.selectionSet ||
             update.geometryChanged ||
-            update.viewportChanged
-          ) {
-            applyRelativeLineNumbers(update.view);
-          }
+            update.viewportChanged;
+          if (visualUpdate) scheduleViewPaint(update.view, false);
           if (!state?.client) return;
           if (update.docChanged && !state.incrementalChanges) state.client.onDocChanged(update.view);
           if (update.selectionSet) state.client.onSelectionChanged(update.view);
-          if (
-            update.docChanged ||
-            update.selectionSet ||
-            update.geometryChanged ||
-            update.viewportChanged
-          ) {
-            state.client.repositionFlash();
-            state.client.renderVisualCaret();
-          }
         }),
       ]),
     );
@@ -6955,7 +8159,7 @@ function deactivate() {
   activeState = null;
 
   try {
-    state.stopRecording?.();
+    state.toolsPanel?.stopRecording?.();
   } catch {
     // ignore
   }
@@ -7006,11 +8210,15 @@ module.exports = {
   activate,
   deactivate,
   __test: {
+    DEFAULTS,
     encodeMsgpack,
     decodeMsgpack,
     RpcClient,
+    disposeRpcAndProcess,
     splitLines,
     lineStartOffset,
+    utf8ByteLength,
+    docLineByteAt,
     offsetToLineByte,
     lineByteToOffset,
     linesLength,
@@ -7027,12 +8235,18 @@ module.exports = {
     firstGrapheme,
     relativeLineLabel,
     caretShouldBlink,
+    parseHostShortcut,
+    hostShortcutIdFromEvent,
+    hostUndoRedoShortcutsFromCommands,
+    defaultHostUndoRedoShortcuts,
     setWindowFocused: (value) => {
       windowFocused = !!value;
     },
     dotRepeatSyncLua: NEOVIM_DOTREPEAT_SYNC_LUA,
     dotRepeatRestoreLua: NEOVIM_DOTREPEAT_RESTORE_LUA,
     setTextLua: NEOVIM_SET_TEXT_LUA,
+    setLinesLua: NEOVIM_SET_LINES_LUA,
+    clearUndoLua: NEOVIM_CLEAR_UNDO_LUA,
     diffLines,
     lineEventChange,
     buildEventBridgeLua,
@@ -7055,6 +8269,7 @@ module.exports = {
     eventSignature,
     parseShortcutConfig,
     parseKeyList,
+    isShortcutDescriptor,
     buildShortcutConfig,
     descriptorFromEvent,
     descriptorNotation,
@@ -7065,8 +8280,12 @@ module.exports = {
     isConflictingShortcut,
     normalizeShortcutText,
     normalizeSettingsValues,
-    parseShortcutConfig,
     formatShortcut,
+    generateMorzLuaConfig,
+    capitalizeFirstLetter,
+    shortcutEditorLines,
+    validateShortcutLine,
+    renderNeovimToolsPanel,
   },
 };
 
