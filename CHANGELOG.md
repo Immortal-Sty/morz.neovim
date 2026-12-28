@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
 ### Added
 
 - **tools panel**: add the responsive Neovim tools panel with a Lua mapping/command
@@ -363,7 +365,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clear the initial buffer setup from Neovim's undo history so `u` only undoes edits.
 - Treat cursor/mode RPC timeouts as recoverable instead of terminating the session.
 
-[Unreleased]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/Immortal-Sty/morz-neovim/compare/0.4.0...HEAD
+[0.4.0]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.2...0.4.0
 [0.3.2]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.2.0...v0.3.0
