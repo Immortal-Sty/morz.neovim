@@ -12,7 +12,7 @@
 const PLUGIN_ID = "morz.neovim";
 const TOOL_ID = "neovim";
 const STYLE_ID = "morz.neovim-style";
-const PANEL_ID = "diagnostics";
+const TOOLS_PANEL_ID = "tools";
 
 const DEFAULTS = {
   enabled: true,
@@ -1534,7 +1534,6 @@ function buildShortcutConfig(state) {
     conflictModes,
     errors,
   };
-  state.neovimShortcuts = white.entries.filter((entry) => entry.source !== "default");
   state.shortcutConfigError = errors.join("\n");
   return state.shortcutConfig;
 }
@@ -1602,11 +1601,6 @@ function isConflictingShortcut(state, event, rawMode, coarseMode) {
   if (modes === undefined) return false;
   if (modes === null) return true;
   return modeMatches(modes, rawMode, coarseMode);
-}
-
-function formatKeyEntry(entry) {
-  const prefix = entry.modes && entry.modes.length ? `${entry.modes.join(",")}:` : "";
-  return `${prefix}${entry.notation || descriptorNotation(entry.descriptor || entry)}`;
 }
 
 function formatShortcut(entry) {
@@ -2701,7 +2695,7 @@ class NeovimClient {
         {},
       ]);
     } catch {
-      // Optional diagnostic.
+      // Optional host compatibility call.
     }
     if (this.channelId != null) {
       try {
@@ -6072,7 +6066,7 @@ return true
 }
 
 // ---------------------------------------------------------------------------
-// CSS, status bar and diagnostics
+// CSS and status bar
 // ---------------------------------------------------------------------------
 
 function installStyle(ctx) {
@@ -6251,29 +6245,345 @@ html.morz-neovim-selection .cm-editor.md-source:not(.is-readonly) .cm-cursorLaye
   min-height: 150px;
 }
 
-.morz-neovim-panel {
-  padding: 10px;
-  font: 13px/1.6 var(--ui-font, sans-serif);
-  color: var(--text-color);
+/* Neovim tools panel */
+.morz-neovim-tools {
+  --mn-border: var(--ui-border, var(--background-modifier-border, rgba(127, 127, 127, 0.24)));
+  --mn-text: var(--ui-text, var(--text-normal, inherit));
+  --mn-strong: var(--ui-strong, var(--text-normal, inherit));
+  --mn-muted: var(--ui-text-muted, var(--text-muted, rgba(127, 127, 127, 0.9)));
+  --mn-panel: var(--ui-panel, var(--background-secondary, rgba(127, 127, 127, 0.06)));
+  --mn-input: var(--ui-bg, var(--background-primary, rgba(127, 127, 127, 0.05)));
+  --mn-accent: var(--ui-accent, var(--interactive-accent, #57a143));
+  --mn-accent-text: var(--ui-on-accent, #fff);
+  --mn-danger: var(--text-error, var(--color-red, #d05252));
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+  color: var(--mn-text);
+  font-family: var(--ui-font, var(--font-interface, sans-serif));
+  font-size: 13px;
+  line-height: 1.45;
 }
-.morz-neovim-panel h3 { margin: 0 0 8px; font-size: 14px; }
-.morz-neovim-panel h4 {
-  margin: 14px 0 6px;
-  font-size: 12px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  opacity: 0.65;
+.morz-neovim-tools * {
+  box-sizing: border-box;
 }
-.morz-neovim-panel dl {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 4px 10px;
+.morz-neovim-tools [hidden] {
+  display: none !important;
+}
+.morz-neovim-tools-header {
+  min-width: 0;
+}
+.morz-neovim-tools-heading {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--mn-strong);
+}
+.morz-neovim-tools-intro {
   margin: 0;
+  color: var(--mn-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
-.morz-neovim-panel dt { opacity: 0.65; }
-.morz-neovim-panel dd { margin: 0; }
-.morz-neovim-panel ul { margin: 0; padding-left: 18px; }
-.morz-neovim-panel code { font-family: var(--monospace); font-size: 0.92em; }
+.morz-neovim-tools-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--mn-border);
+  border-radius: 10px;
+  background: var(--mn-panel);
+}
+.morz-neovim-tools-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.morz-neovim-tools-card-title-wrap {
+  min-width: 0;
+}
+.morz-neovim-tools-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.morz-neovim-tools-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--mn-strong);
+}
+.morz-neovim-tools-subtitle {
+  margin: 3px 0 0;
+  color: var(--mn-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.morz-neovim-tools-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.16);
+  color: var(--mn-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.morz-neovim-tools-segmented {
+  display: inline-flex;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 3px;
+  gap: 2px;
+  border: 1px solid var(--mn-border);
+  border-radius: 8px;
+  background: rgba(127, 127, 127, 0.08);
+}
+.morz-neovim-tools-segment {
+  border: 0;
+  background: transparent;
+  color: var(--mn-muted);
+  padding: 5px 10px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.morz-neovim-tools-segment:hover {
+  background: rgba(127, 127, 127, 0.12);
+  color: var(--mn-text);
+}
+.morz-neovim-tools-segment.is-active {
+  background: var(--mn-accent);
+  color: var(--mn-accent-text);
+}
+.morz-neovim-tools-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+.morz-neovim-tools-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.morz-neovim-tools-label {
+  color: var(--mn-muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.morz-neovim-tools-control {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--mn-border);
+  border-radius: 7px;
+  background: var(--mn-input);
+  color: var(--mn-text);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.morz-neovim-tools-control:focus {
+  border-color: var(--mn-accent);
+  box-shadow: 0 0 0 2px rgba(87, 161, 67, 0.18);
+}
+.morz-neovim-tools-hint {
+  margin: 0;
+  color: var(--mn-muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.morz-neovim-tools-output-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.morz-neovim-tools-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.morz-neovim-tools-btn {
+  appearance: none;
+  border: 1px solid var(--mn-border);
+  border-radius: 7px;
+  background: var(--mn-input);
+  color: var(--mn-text);
+  padding: 5px 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.morz-neovim-tools-btn:hover:not(:disabled) {
+  background: rgba(127, 127, 127, 0.14);
+}
+.morz-neovim-tools-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.morz-neovim-tools-btn-primary {
+  border-color: transparent;
+  background: var(--mn-accent);
+  color: var(--mn-accent-text);
+}
+.morz-neovim-tools-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+  background: var(--mn-accent);
+}
+.morz-neovim-tools-btn-danger {
+  color: var(--mn-danger);
+  border-color: rgba(208, 82, 82, 0.35);
+  background: rgba(208, 82, 82, 0.06);
+}
+.morz-neovim-tools-btn-danger:hover:not(:disabled) {
+  background: rgba(208, 82, 82, 0.14);
+}
+.morz-neovim-tools-record.is-recording,
+.morz-neovim-tools-card.is-recording {
+  border-color: var(--mn-accent);
+}
+.morz-neovim-tools-record.is-recording {
+  background: var(--mn-accent);
+  color: var(--mn-accent-text);
+}
+.morz-neovim-tools-code {
+  margin: 0;
+  padding: 10px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  border: 1px solid var(--mn-border);
+  border-radius: 8px;
+  background: var(--mn-input);
+  color: var(--mn-text);
+  font: 12px/1.55 var(--monospace, ui-monospace, SFMono-Regular, Consolas, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.morz-neovim-tools-code.is-empty {
+  color: var(--mn-muted);
+  white-space: normal;
+}
+.morz-neovim-tools-code code {
+  font: inherit;
+}
+.morz-neovim-tools-card-whitelist .morz-neovim-tools-title::before,
+.morz-neovim-tools-card-blacklist .morz-neovim-tools-title::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--mn-accent);
+  vertical-align: middle;
+}
+.morz-neovim-tools-card-blacklist .morz-neovim-tools-title::before {
+  background: var(--mn-muted);
+}
+.morz-neovim-tools-shortcut-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.morz-neovim-tools-shortcut {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--mn-input);
+}
+.morz-neovim-tools-shortcut.is-invalid {
+  border-color: rgba(208, 82, 82, 0.45);
+  background: rgba(208, 82, 82, 0.09);
+}
+.morz-neovim-tools-shortcut-key {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--mn-text);
+  font: 12px/1.4 var(--monospace, ui-monospace, SFMono-Regular, Consolas, monospace);
+}
+.morz-neovim-tools-shortcut.is-invalid .morz-neovim-tools-shortcut-key {
+  color: var(--mn-danger);
+}
+.morz-neovim-tools-shortcut-reason {
+  flex: 0 1 auto;
+  color: var(--mn-danger);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.morz-neovim-tools-icon-btn {
+  appearance: none;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mn-muted);
+  font: 16px/1 inherit;
+  cursor: pointer;
+}
+.morz-neovim-tools-icon-btn:hover {
+  border-color: rgba(208, 82, 82, 0.35);
+  background: rgba(208, 82, 82, 0.12);
+  color: var(--mn-danger);
+}
+.morz-neovim-tools-empty {
+  padding: 8px 4px;
+  color: var(--mn-muted);
+  font-size: 12px;
+  font-style: italic;
+}
+.morz-neovim-tools-lists {
+  align-items: start;
+}
+@media (max-width: 420px) {
+  .morz-neovim-tools {
+    padding: 10px;
+    gap: 10px;
+  }
+  .morz-neovim-tools-card {
+    padding: 10px;
+  }
+  .morz-neovim-tools-segmented {
+    width: 100%;
+  }
+  .morz-neovim-tools-segment {
+    flex: 1 1 0;
+  }
+}
+
 `;
   document.head.append(style);
   ctx.onDispose(() => style.remove());
@@ -6333,322 +6643,601 @@ function refreshStatus() {
   state.bar.refresh();
 }
 
-async function saveShortcutList(ctx, list) {
-  const state = activeState;
-  if (!state) return;
-  const text = list
-    .map((entry) => formatKeyEntry(entry))
-    .filter(Boolean)
-    .join("\n");
-  state.settings.sendToNeovimKeys = text;
-  applyShortcutConfig(state);
-  notifyShortcutConfig(ctx, state);
+// ---------------------------------------------------------------------------
+// Neovim tools panel
+// ---------------------------------------------------------------------------
+
+function luaConfigString(value) {
+  const text = String(value ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t");
+  return `"${text}"`;
+}
+
+function capitalizeFirstLetter(value) {
+  return String(value ?? "").replace(
+    /^(\s*)(\S)/,
+    (_match, space, char) => `${space}${char.toUpperCase()}`,
+  );
+}
+
+function generateMorzLuaConfig(mode, value, command) {
+  const id = command && typeof command.id === "string" ? command.id.trim() : "";
+  const text = String(value ?? "").trim();
+  if (!id || !text) return "";
+  const description = luaConfigString(command.name || id);
+  if (mode === "command") {
+    const name = capitalizeFirstLetter(text);
+    return `vim.api.nvim_create_user_command(${luaConfigString(name)}, function()\n  morz_command(${luaConfigString(id)})\nend, { desc = ${description} })`;
+  }
+  return `vim.keymap.set("n", ${luaConfigString(text)}, ${luaConfigString(`<Cmd>Morz command ${id}<CR>`)}, { desc = ${description} })`;
+}
+
+function shortcutEditorLines(value) {
+  return String(value ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function validateShortcutLine(line, lineNumber, source) {
+  const parsed = parseKeyLine(line, lineNumber, source);
+  if (!parsed) return { valid: true, empty: true };
+  if (parsed.error) return { valid: false, error: "syntax", detail: parsed.error };
+  if (!isShortcutDescriptor(parsed.entry.descriptor)) {
+    return { valid: false, error: "unsupported" };
+  }
+  return { valid: true, entry: parsed.entry };
+}
+
+function listMorzCommandsForTools(ctx) {
   try {
-    await ctx.settings.set({ sendToNeovimKeys: text });
-  } catch (error) {
-    notifyError(ctx, "notice.shortcutsSave", "Failed to save shortcuts", "保存快捷键失败", error);
+    const api = ctx.commands;
+    if (!api || typeof api.list !== "function") return [];
+    const list = api.list();
+    if (!Array.isArray(list)) return [];
+    return list.filter((command) => command && typeof command.id === "string" && command.id);
+  } catch {
+    return [];
   }
 }
 
-function startShortcutRecording(ctx, refresh) {
-  const state = activeState;
-  if (!state || state.recording) return;
-  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-  state.recording = true;
-  let timer = null;
-  const finish = () => {
-    if (!state.recording) return;
-    state.recording = false;
-    window.removeEventListener("keydown", onKey, true);
-    if (timer != null) ctx.timers.clear(timer);
-    timer = null;
-    if (state.stopRecording === finish) state.stopRecording = null;
-    refresh();
-  };
-  const onKey = (event) => {
-    if (MODIFIER_KEYS.has(event.key)) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      return;
-    }
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.metaKey) {
-      finish();
-      return;
-    }
-    const descriptor = descriptorFromEvent(event);
-    finish();
-    if (!descriptor) return;
-    const entry = {
-      modes: null,
-      descriptor,
-      id: descriptorId(descriptor),
-      notation: descriptorNotation(descriptor),
-      line: 0,
-      source: "user",
-    };
-    const list = [...state.neovimShortcuts];
-    if (!list.some((item) => item.id === entry.id && !item.modes)) list.push(entry);
-    saveShortcutList(ctx, list)
-      .then(() => refresh())
-      .catch((error) => notifyError(ctx, "notice.shortcutsSave", "Failed to save shortcuts", "保存快捷键失败", error));
-  };
-  window.addEventListener("keydown", onKey, true);
-  timer = ctx.timers.setTimeout(finish, 10000);
-  state.stopRecording = finish;
-  refresh();
+let toolsFieldSequence = 0;
+
+function createToolNode(tag, className = "", text = null) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
 }
 
-function renderShortcutEditor(ctx) {
+function renderNeovimToolsPanel(ctx) {
   const state = activeState;
-  const box = document.createElement("div");
-  if (!state) return box;
-  const render = () => {
-    box.replaceChildren();
-    const title = document.createElement("h4");
-    title.textContent = tr(ctx, "panel.shortcuts", "Keys sent to Neovim", "交给 Neovim 的快捷键");
-    box.append(title);
+  if (state?.toolsPanel?.stopRecording) state.toolsPanel.stopRecording();
 
-    if (state.recording) {
-      const hint = document.createElement("p");
-      hint.textContent = tr(ctx, "panel.shortcuts.recording", "Press a key combination… (Esc cancels)", "请按下组合键……（Esc 取消）");
-      box.append(hint);
-      const cancel = document.createElement("button");
-      cancel.type = "button";
-      cancel.textContent = tr(ctx, "panel.shortcuts.cancel", "Cancel", "取消");
-      cancel.onclick = () => state.stopRecording?.();
-      box.append(cancel);
-    } else {
-      const record = document.createElement("button");
-      record.type = "button";
-      record.textContent = tr(ctx, "panel.shortcuts.record", "Record shortcut", "录制快捷键");
-      record.onclick = () => startShortcutRecording(ctx, render);
-      box.append(record);
+  const root = createToolNode("div", "morz-neovim-tools");
+  root.dataset.plugin = PLUGIN_ID;
+
+  const header = createToolNode("div", "morz-neovim-tools-header");
+  header.append(
+    createToolNode(
+      "h2",
+      "morz-neovim-tools-heading",
+      tr(ctx, "tools.title", "Neovim tools", "Neovim 工具"),
+    ),
+    createToolNode(
+      "p",
+      "morz-neovim-tools-intro",
+      tr(
+        ctx,
+        "tools.intro",
+        "Generate init.lua bindings for Morz commands and manage shortcut lists.",
+        "为 Morz 命令生成 init.lua 配置，并快速管理快捷键名单。",
+      ),
+    ),
+  );
+  root.append(header);
+
+  // Mapping generator -------------------------------------------------------
+  const generatorCard = createToolNode("section", "morz-neovim-tools-card");
+  const generatorHead = createToolNode("div", "morz-neovim-tools-card-head");
+  const generatorTitleWrap = createToolNode("div", "morz-neovim-tools-card-title-wrap");
+  generatorTitleWrap.append(
+    createToolNode(
+      "h3",
+      "morz-neovim-tools-title",
+      tr(ctx, "tools.generator.title", "Mapping generator", "映射生成器"),
+    ),
+    createToolNode(
+      "p",
+      "morz-neovim-tools-subtitle",
+      tr(
+        ctx,
+        "tools.generator.subtitle",
+        "Create Lua snippets for init.lua from any Morz command.",
+        "把任意 Morz 命令生成为可直接粘贴到 init.lua 的 Lua 配置。",
+      ),
+    ),
+  );
+  generatorHead.append(generatorTitleWrap);
+  generatorCard.append(generatorHead);
+
+  const modeBar = createToolNode("div", "morz-neovim-tools-segmented");
+  modeBar.setAttribute("role", "tablist");
+  const modeButtons = {};
+  for (const [modeValue, en, zh] of [
+    ["mapping", "Key mapping", "键映射"],
+    ["command", "New command", "新建命令"],
+  ]) {
+    const button = createToolNode(
+      "button",
+      "morz-neovim-tools-segment",
+      tr(ctx, `tools.generator.mode.${modeValue}`, en, zh),
+    );
+    button.type = "button";
+    button.dataset.mode = modeValue;
+    button.setAttribute("role", "tab");
+    modeBar.append(button);
+    modeButtons[modeValue] = button;
+  }
+  generatorCard.append(modeBar);
+
+  const fieldId = `morz-neovim-tools-field-${++toolsFieldSequence}`;
+  const makeField = (labelNode, control) => {
+    const field = createToolNode("div", "morz-neovim-tools-field");
+    field.append(labelNode, control);
+    return field;
+  };
+  const firstLabel = createToolNode("span", "morz-neovim-tools-label");
+  firstLabel.id = `${fieldId}-key`;
+  const firstInput = createToolNode("input", "morz-neovim-tools-control");
+  firstInput.type = "text";
+  firstInput.spellcheck = false;
+  firstInput.autocomplete = "off";
+  firstInput.setAttribute("aria-labelledby", firstLabel.id);
+  const commandLabel = createToolNode(
+    "span",
+    "morz-neovim-tools-label",
+    tr(ctx, "tools.generator.command", "Morz command", "Morz 命令"),
+  );
+  commandLabel.id = `${fieldId}-command`;
+  const commandSelect = createToolNode("select", "morz-neovim-tools-control");
+  commandSelect.setAttribute("aria-labelledby", commandLabel.id);
+  const formGrid = createToolNode("div", "morz-neovim-tools-grid");
+  formGrid.append(
+    makeField(firstLabel, firstInput),
+    makeField(commandLabel, commandSelect),
+  );
+  generatorCard.append(formGrid);
+
+  const generatorHint = createToolNode("p", "morz-neovim-tools-hint");
+  generatorCard.append(generatorHint);
+
+  const outputHead = createToolNode("div", "morz-neovim-tools-output-head");
+  const outputLabel = createToolNode(
+    "span",
+    "morz-neovim-tools-label",
+    tr(ctx, "tools.generator.output", "Generated Lua", "生成的 Lua"),
+  );
+  const copyButton = createToolNode(
+    "button",
+    "morz-neovim-tools-btn morz-neovim-tools-btn-primary",
+    tr(ctx, "tools.generator.copy", "Copy Lua", "复制 Lua"),
+  );
+  copyButton.type = "button";
+  outputHead.append(outputLabel, copyButton);
+  const codeBlock = createToolNode("pre", "morz-neovim-tools-code");
+  const codeText = createToolNode("code");
+  codeBlock.append(codeText);
+  generatorCard.append(outputHead, codeBlock);
+  root.append(generatorCard);
+
+  let generatorMode = "mapping";
+  const generatorValues = { mapping: "", command: "" };
+  let commands = [];
+  let selectedCommandId = "";
+
+  const currentCommand = () =>
+    commands.find((command) => command.id === selectedCommandId) || null;
+
+  const currentGeneratedCode = () => {
+    const command = currentCommand();
+    if (!command) return "";
+    return generateMorzLuaConfig(generatorMode, generatorValues[generatorMode], command);
+  };
+
+  const updatePreview = () => {
+    const code = currentGeneratedCode();
+    codeText.textContent =
+      code ||
+      tr(
+        ctx,
+        "tools.generator.placeholder",
+        "Fill both fields and choose a command to generate Lua.",
+        "填写内容并选择命令后生成 Lua 配置。",
+      );
+    codeBlock.classList.toggle("is-empty", !code);
+    copyButton.disabled = !code;
+  };
+
+  const updateGeneratorMode = () => {
+    for (const [value, button] of Object.entries(modeButtons)) {
+      const active = value === generatorMode;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", String(active));
     }
-
-    if (state.shortcutConfigError) {
-      const error = document.createElement("p");
-      error.style.color = "var(--text-error, #d14)";
-      error.textContent = state.shortcutConfigError;
-      box.append(error);
-    }
-
-    const list = document.createElement("ul");
-    if (state.neovimShortcuts.length === 0) {
-      const item = document.createElement("li");
-      item.textContent = tr(ctx, "panel.shortcuts.empty", "No overrides", "没有覆盖项");
-      list.append(item);
+    if (generatorMode === "command") {
+      firstLabel.textContent = tr(ctx, "tools.generator.newCommand", "New command name", "新命令名称");
+      firstInput.placeholder = "MyCommand";
+      generatorHint.textContent = tr(
+        ctx,
+        "tools.generator.commandHint",
+        "The first letter is capitalised automatically; the generated command calls morz_command(id).",
+        "首字母会自动大写；生成的命令通过 morz_command(id) 执行 Morz 命令。",
+      );
     } else {
-      for (const entry of state.neovimShortcuts) {
-        const item = document.createElement("li");
-        const label = document.createElement("code");
-        label.textContent = formatShortcut(entry);
-        item.append(label, " ");
-        const remove = document.createElement("button");
-        remove.type = "button";
-        remove.textContent = tr(ctx, "panel.shortcuts.remove", "Remove", "删除");
-        remove.onclick = () => {
-          const next = state.neovimShortcuts.filter(
-            (candidate) =>
-              !(candidate.id === entry.id && (!candidate.modes && !entry.modes
-                ? true
-                : candidate.modes && entry.modes && candidate.modes.join(",") === entry.modes.join(","))),
-          );
-          saveShortcutList(ctx, next).then(render).catch(() => {});
-        };
-        item.append(remove);
-        list.append(item);
+      firstLabel.textContent = tr(
+        ctx,
+        "tools.generator.keySequence",
+        "Neovim key sequence",
+        "Neovim 键序列",
+      );
+      firstInput.placeholder = "<leader>p";
+      generatorHint.textContent = tr(
+        ctx,
+        "tools.generator.mappingHint",
+        "Generates a normal-mode vim.keymap.set(...) snippet.",
+        "生成普通模式 n 的 vim.keymap.set(...) 配置。",
+      );
+    }
+    firstInput.value = generatorValues[generatorMode];
+    updatePreview();
+  };
+
+  const refreshCommands = () => {
+    commands = listMorzCommandsForTools(ctx);
+    const previous = commandSelect.value || selectedCommandId;
+    while (commandSelect.firstChild) commandSelect.removeChild(commandSelect.firstChild);
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = commands.length
+      ? tr(ctx, "tools.generator.chooseCommand", "Select a Morz command…", "选择 Morz 命令…")
+      : tr(ctx, "tools.generator.noCommands", "No Morz commands available", "当前没有可用的 Morz 命令");
+    commandSelect.append(placeholder);
+    for (const command of commands) {
+      const option = document.createElement("option");
+      option.value = command.id;
+      const name = typeof command.name === "string" && command.name ? command.name : command.id;
+      option.textContent = name === command.id ? command.id : `${name} — ${command.id}`;
+      commandSelect.append(option);
+    }
+    if (previous && commands.some((command) => command.id === previous)) {
+      commandSelect.value = previous;
+      selectedCommandId = previous;
+    } else {
+      commandSelect.value = "";
+      selectedCommandId = "";
+    }
+    updatePreview();
+  };
+
+  for (const [value, button] of Object.entries(modeButtons)) {
+    button.addEventListener("click", () => {
+      generatorMode = value;
+      updateGeneratorMode();
+    });
+  }
+  firstInput.addEventListener("input", () => {
+    let value = firstInput.value;
+    if (generatorMode === "command") {
+      const next = capitalizeFirstLetter(value);
+      if (next !== value) {
+        const position = firstInput.selectionStart;
+        firstInput.value = next;
+        if (typeof firstInput.setSelectionRange === "function") {
+          const caret = Math.max(1, Math.min(next.length, position == null ? next.length : position));
+          firstInput.setSelectionRange(caret, caret);
+        }
+        value = next;
       }
     }
-    box.append(list);
-
-    const note = document.createElement("p");
-    note.style.opacity = "0.7";
-    note.textContent = tr(
-      ctx,
-      "panel.shortcuts.note",
-      "Recorded keys are written as Neovim notation. Built-in defaults <C-z>, <C-y> and <A-f4> are always active and cannot be removed here.",
-      "录制的键会写成 Neovim 记法。内置默认项 <C-z>、<C-y>、<A-f4> 始终生效，不能在这里删除。",
-    );
-    box.append(note);
-  };
-  render();
-  return box;
-}
-
-function renderPanel(ctx) {
-  const state = activeState;
-  const box = document.createElement("div");
-  box.className = "morz-neovim-panel";
-  const title = document.createElement("h3");
-  title.textContent = tr(ctx, "panel.title", "Neovim integration", "Neovim 集成");
-  box.append(title);
-
-  const list = document.createElement("dl");
-  const addRow = (label, value) => {
-    const dt = document.createElement("dt");
-    dt.textContent = label;
-    const dd = document.createElement("dd");
-    dd.textContent = value;
-    list.append(dt, dd);
-  };
-  addRow(
-    tr(ctx, "panel.tools", "Tool runtime", "工具运行时"),
-    state.launcher.available ? tr(ctx, "panel.available", "available", "可用") : tr(ctx, "panel.missing", "missing", "缺失"),
-  );
-  addRow(
-    tr(ctx, "panel.tool", "Neovim tool", "Neovim 工具"),
-    state.toolInfo ? `${state.toolInfo.version} (${state.toolInfo.source})` : tr(ctx, "panel.notLoaded", "not loaded", "未加载"),
-  );
-  addRow(
-    tr(ctx, "panel.nvim", "Neovim", "Neovim"),
-    state.nvimVersion
-      ? `${state.nvimVersion.major}.${state.nvimVersion.minor}.${state.nvimVersion.patch}`
-      : tr(ctx, "panel.notConnected", "not connected", "未连接"),
-  );
-  addRow(tr(ctx, "panel.session", "Session", "会话"), state.client ? tr(ctx, "panel.running", "running", "运行中") : tr(ctx, "panel.stopped", "stopped", "未运行"));
-  addRow(
-    tr(ctx, "panel.eventBridge", "Mode/cursor events", "模式/光标事件"),
-    state.client
-      ? state.client.eventBridgeInstalled
-        ? tr(ctx, "panel.eventBridge.autocmd", "autocmd bridge", "autocmd 事件桥")
-        : tr(ctx, "panel.eventBridge.poll", "polling fallback", "轮询回退")
-      : tr(ctx, "panel.notConnected", "not connected", "未连接"),
-  );
-  addRow(
-    tr(ctx, "panel.changes", "Editor changes", "编辑器变更"),
-    state.incrementalChanges
-      ? tr(ctx, "panel.changes.incremental", "incremental (changes)", "增量（changes）")
-      : tr(ctx, "panel.changes.diff", "debounced diff", "防抖全文 diff"),
-  );
-  addRow(
-    tr(ctx, "panel.quickPick", "Command palette", "命令面板"),
-    state.client?.hasQuickPick
-      ? tr(ctx, "panel.quickPick.on", "quickPick", "quickPick")
-      : tr(ctx, "panel.quickPick.off", "legacy cmdline", "旧命令行"),
-  );
-  addRow(
-    tr(ctx, "panel.views", "Visible views", "可见视图"),
-    state.client
-      ? state.client.multiView
-        ? String(state.client.viewStates.size)
-        : tr(ctx, "panel.views.single", "single-view fallback", "单视图回退")
-      : "0",
-  );
-  addRow(
-    tr(ctx, "panel.buffers", "Neovim buffers", "Neovim buffer"),
-    state.client ? String(state.client.buffers.size) : "0",
-  );
-  const stream = state.client?.rpc?.streamInfo?.() || state.stream;
-  if (stream) {
-    const parts = [`seq ${stream.sequence}`, `gaps ${stream.gaps}`];
-    if (stream.queuedBytes != null) parts.push(`queued ${stream.queuedBytes}B`);
-    if (stream.droppedChunks) parts.push(`dropped ${stream.droppedChunks}`);
-    if (stream.exit) parts.push(`exit ${stream.exit.reason}`);
-    addRow(tr(ctx, "panel.stream", "Tool stream", "工具流"), parts.join(" · "));
-  }
-  if (state.client?.lastEvent) {
-    addRow(
-      tr(ctx, "panel.lastEvent", "Last Neovim event", "最近 Neovim 事件"),
-      state.client.lastEvent,
-    );
-  }
-  addRow(tr(ctx, "panel.mode", "Editor mode", "编辑器模式"), modeLabel(ctx, detectMode(ctx)));
-  addRow(
-    tr(ctx, "panel.cursor", "Cursor shape", "光标形状"),
-    state.settings.followGuicursor && state.client?.guicursorStyle
-      ? `${state.client.guicursorStyle} (guicursor)`
-      : tr(ctx, "panel.cursor.settings", "plugin settings", "插件设置"),
-  );
-  if (state.client) {
-    addRow(
-      tr(ctx, "panel.guicursor", "guicursor data", "guicursor 数据"),
-      `redraw ${state.client.redrawCount} · info ${state.client.modeInfoSets} · ${
-        state.client.cursorStyleEnabled ? "on" : "off"
-      }${state.client.guicursorStyle ? ` · ${state.client.guicursorStyle}` : ""}`,
-    );
-    addRow(
-      tr(ctx, "panel.flash", "Flash labels", "Flash 标签"),
-      !state.settings.flashLabels
-        ? tr(ctx, "panel.off", "off", "关闭")
-        : state.client.flashNs == null
-          ? tr(ctx, "panel.flash.waiting", "waiting for namespace", "等待命名空间")
-          : `ns ${state.client.flashNs}${
-              state.client.flashNamespaceName ? ` (${state.client.flashNamespaceName})` : ""
-            } · ${state.client.flashItems?.labels.length || 0} / ${
-              state.client.flashItems?.ranges.length || 0
-            }`,
-    );
-  }
-  addRow(tr(ctx, "panel.source", "Source active", "源码模式激活"), isSourceActive(ctx) ? tr(ctx, "panel.yes", "yes", "是") : tr(ctx, "panel.no", "no", "否"));
-  addRow(tr(ctx, "panel.morzFlag", "vim.g.morz", "vim.g.morz"), state.morzFlag == null ? tr(ctx, "panel.unknown", "not checked", "未检查") : String(state.morzFlag));
-  if (state.lastError) addRow(tr(ctx, "panel.lastError", "Last error", "最近错误"), state.lastError);
-  if (state.stderr) addRow(tr(ctx, "panel.stderr", "Neovim stderr", "Neovim stderr"), state.stderr);
-  if (state.client) {
-    let dirty = null;
+    generatorValues[generatorMode] = value;
+    updatePreview();
+  });
+  commandSelect.addEventListener("change", () => {
+    selectedCommandId = commandSelect.value;
+    updatePreview();
+  });
+  copyButton.addEventListener("click", async () => {
+    const code = currentGeneratedCode();
+    if (!code) return;
     try {
-      dirty = typeof ctx.active?.isDirty === "function" ? !!ctx.active.isDirty() : null;
-    } catch {
-      dirty = null;
+      if (typeof ctx.ui.copy === "function") await ctx.ui.copy(code);
+      else if (typeof navigator !== "undefined" && navigator.clipboard) {
+        await navigator.clipboard.writeText(code);
+      }
+      ctx.ui.notice(
+        tr(ctx, "tools.generator.copied", "Copied Lua config.", "已复制 Lua 配置。"),
+        { timeout: 2500 },
+      );
+    } catch (error) {
+      notifyError(ctx, "notice.copyFailed", "Failed to copy", "复制失败", error);
     }
-    addRow(
-      tr(ctx, "panel.document", "Document", "文档"),
-      dirty == null
-        ? tr(ctx, "panel.unknown", "unknown", "未知")
-        : dirty
-          ? tr(ctx, "panel.unsaved", "unsaved", "未保存")
-          : tr(ctx, "panel.saved", "saved", "已保存"),
-    );
-    if (state.lastSave) {
-      addRow(
-        tr(ctx, "panel.lastSave", "Last save", "最近保存"),
-        `${state.lastSave.path || ""} v${state.lastSave.version} (${state.lastSave.source})`,
+  });
+
+  // Shortcut list editors ---------------------------------------------------
+  const listsGrid = createToolNode("div", "morz-neovim-tools-grid morz-neovim-tools-lists");
+  const listCards = [];
+
+  const currentShortcutValue = (key) => {
+    const value = activeState?.settings?.[key] ?? DEFAULTS[key] ?? "";
+    return typeof value === "string" ? value : "";
+  };
+
+  const stopAllRecording = () => {
+    for (const card of listCards) card.stopRecording();
+  };
+
+  async function writeShortcutLines(key, lines) {
+    const value = lines.join("\n");
+    const previous = activeState?.settings?.[key];
+    if (activeState) {
+      activeState.settings = { ...activeState.settings, [key]: value };
+      applyShortcutConfig(activeState);
+    }
+    refreshShortcutCards();
+    try {
+      await ctx.settings.set({ [key]: value });
+    } catch (error) {
+      if (activeState && previous !== undefined) {
+        activeState.settings = { ...activeState.settings, [key]: previous };
+        applyShortcutConfig(activeState);
+      }
+      refreshShortcutCards();
+      notifyError(
+        ctx,
+        "notice.shortcutSave",
+        "Failed to save shortcut list",
+        "保存快捷键列表失败",
+        error,
       );
     }
   }
-  box.append(list);
 
-  const logNote = document.createElement("p");
-  logNote.textContent = tr(
-    ctx,
-    "panel.logs",
-    "Logs are written to the WebView console ([morz-neovim] …).",
-    "日志输出到 WebView 控制台（[morz-neovim] …）。",
-  );
-  logNote.style.marginTop = "12px";
-  logNote.style.opacity = "0.7";
-  box.append(logNote);
-  box.append(renderShortcutEditor(ctx));
-
-  const requirementsTitle = document.createElement("h4");
-  requirementsTitle.textContent = tr(ctx, "panel.requirements", "Runtime contract", "运行时契约");
-  box.append(requirementsTitle);
-  const requirements = document.createElement("ul");
-  for (const [en, zh] of [
-    ["ctx.tools.get(\"neovim\")", "ctx.tools.get(\"neovim\")"],
-    ["tool.spawn(args)", "tool.spawn(args)"],
-    ["msgpack-RPC in main.js", "main.js 内实现 msgpack-RPC"],
-    ["ctx.editor.onViewChange(cb)", "ctx.editor.onViewChange(cb)"],
-    ["vim.g.morz set by --cmd", "宿主通过 --cmd 设置 vim.g.morz"],
-  ]) {
-    const li = document.createElement("li");
-    li.textContent = tr(ctx, `panel.api.${en}`, en, zh);
-    requirements.append(li);
+  function refreshShortcutCards() {
+    for (const card of listCards) card.refresh();
   }
-  box.append(requirements);
 
-  const note = document.createElement("p");
-  note.textContent = tr(
-    ctx,
-    "panel.contract",
-    "See docs/PLUGIN-TOOLS-CONTRACT.md for the frozen tool runtime contract.",
-    "冻结的工具运行时契约见 docs/PLUGIN-TOOLS-CONTRACT.md。",
+  const makeShortcutCard = (spec) => {
+    const card = createToolNode("section", `morz-neovim-tools-card morz-neovim-tools-card-${spec.tone}`);
+    const head = createToolNode("div", "morz-neovim-tools-card-head");
+    const titleWrap = createToolNode("div", "morz-neovim-tools-card-title-wrap");
+    const titleRow = createToolNode("div", "morz-neovim-tools-title-row");
+    const title = createToolNode("h3", "morz-neovim-tools-title", spec.title);
+    const count = createToolNode("span", "morz-neovim-tools-badge", "0");
+    titleRow.append(title, count);
+    titleWrap.append(
+      titleRow,
+      createToolNode("p", "morz-neovim-tools-subtitle", spec.subtitle),
+    );
+    head.append(titleWrap);
+    card.append(head);
+
+    const actions = createToolNode("div", "morz-neovim-tools-actions");
+    const recordButton = createToolNode(
+      "button",
+      "morz-neovim-tools-btn morz-neovim-tools-record",
+      tr(ctx, "tools.list.record", "Record shortcut", "录入快捷键"),
+    );
+    recordButton.type = "button";
+    recordButton.setAttribute("aria-pressed", "false");
+    const clearInvalidButton = createToolNode(
+      "button",
+      "morz-neovim-tools-btn morz-neovim-tools-btn-danger",
+      tr(ctx, "tools.list.clearInvalid", "Remove invalid", "删除无效项"),
+    );
+    clearInvalidButton.type = "button";
+    actions.append(recordButton, clearInvalidButton);
+    card.append(actions);
+
+    if (spec.key === "keepInMorzKeys") {
+      card.append(
+        createToolNode(
+          "p",
+          "morz-neovim-tools-hint",
+          tr(
+            ctx,
+            "tools.list.builtinBlacklist",
+            "Built-in default (immutable): <A-f4>.",
+            "内置默认项（不可删除）：<A-f4>。",
+          ),
+        ),
+      );
+    }
+
+    const listElement = createToolNode("div", "morz-neovim-tools-shortcut-list");
+    card.append(listElement);
+
+    let recording = false;
+    const stopRecording = () => {
+      if (!recording) return;
+      recording = false;
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("keydown", onKeyDown, true);
+        window.removeEventListener("pointerdown", onPointerDown, true);
+      }
+      card.classList.remove("is-recording");
+      recordButton.classList.remove("is-recording");
+      recordButton.setAttribute("aria-pressed", "false");
+      recordButton.textContent = tr(ctx, "tools.list.record", "Record shortcut", "录入快捷键");
+    };
+    const onPointerDown = (event) => {
+      if (event.target !== root && typeof root.contains === "function" && !root.contains(event.target)) {
+        stopRecording();
+      }
+    };
+    const onKeyDown = (event) => {
+      if (event.repeat) return;
+      if (MODIFIER_KEYS.has(event.key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+      if (
+        event.key === "Escape" &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        !event.shiftKey
+      ) {
+        stopRecording();
+        return;
+      }
+      const descriptor = descriptorFromEvent(event);
+      if (!descriptor) return;
+      const notation = descriptorNotation(descriptor);
+      stopRecording();
+      const lines = shortcutEditorLines(currentShortcutValue(spec.key));
+      if (!lines.includes(notation)) {
+        lines.push(notation);
+        void writeShortcutLines(spec.key, lines);
+      }
+    };
+
+    recordButton.addEventListener("click", () => {
+      if (recording) {
+        stopRecording();
+        return;
+      }
+      stopAllRecording();
+      recording = true;
+      card.classList.add("is-recording");
+      recordButton.classList.add("is-recording");
+      recordButton.setAttribute("aria-pressed", "true");
+      recordButton.textContent = tr(
+        ctx,
+        "tools.list.recording",
+        "Press shortcut… (Esc cancels)",
+        "请按快捷键…（Esc 取消）",
+      );
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("keydown", onKeyDown, true);
+        window.addEventListener("pointerdown", onPointerDown, true);
+      }
+    });
+
+    clearInvalidButton.addEventListener("click", () => {
+      const lines = shortcutEditorLines(currentShortcutValue(spec.key));
+      const validLines = lines.filter(
+        (line, index) => validateShortcutLine(line, index + 1, spec.source).valid,
+      );
+      if (validLines.length !== lines.length) void writeShortcutLines(spec.key, validLines);
+    });
+
+    const refresh = () => {
+      const lines = shortcutEditorLines(currentShortcutValue(spec.key));
+      const checks = lines.map((line, index) =>
+        validateShortcutLine(line, index + 1, spec.source),
+      );
+      const invalidCount = checks.filter((check) => !check.valid).length;
+      count.textContent = String(lines.length);
+      clearInvalidButton.disabled = invalidCount === 0;
+      clearInvalidButton.hidden = invalidCount === 0;
+      clearInvalidButton.textContent =
+        tr(ctx, "tools.list.clearInvalid", "Remove invalid", "删除无效项") +
+        (invalidCount ? ` (${invalidCount})` : "");
+      while (listElement.firstChild) listElement.removeChild(listElement.firstChild);
+      if (!lines.length) {
+        listElement.append(
+          createToolNode(
+            "div",
+            "morz-neovim-tools-empty",
+            tr(ctx, "tools.list.empty", "No shortcuts yet.", "还没有快捷键。"),
+          ),
+        );
+        return;
+      }
+      lines.forEach((line, index) => {
+        const check = checks[index];
+        const row = createToolNode(
+          "div",
+          `morz-neovim-tools-shortcut${check.valid ? "" : " is-invalid"}`,
+        );
+        row.append(createToolNode("code", "morz-neovim-tools-shortcut-key", line));
+        if (!check.valid) {
+          const reason = createToolNode(
+            "span",
+            "morz-neovim-tools-shortcut-reason",
+            check.error === "syntax"
+              ? tr(ctx, "tools.list.invalidSyntax", "Invalid syntax", "语法错误")
+              : tr(ctx, "tools.list.unsupported", "Unsupported shortcut", "不支持的快捷键"),
+          );
+          if (check.detail) reason.title = check.detail;
+          row.append(reason);
+        }
+        const removeButton = createToolNode("button", "morz-neovim-tools-icon-btn", "×");
+        removeButton.type = "button";
+        removeButton.title = tr(ctx, "tools.list.remove", "Remove", "删除");
+        removeButton.setAttribute(
+          "aria-label",
+          `${tr(ctx, "tools.list.remove", "Remove", "删除")} ${line}`,
+        );
+        removeButton.addEventListener("click", () => {
+          const next = lines.slice();
+          next.splice(index, 1);
+          void writeShortcutLines(spec.key, next);
+        });
+        row.append(removeButton);
+        listElement.append(row);
+      });
+    };
+
+    listCards.push({ refresh, stopRecording });
+    return card;
+  };
+
+  listsGrid.append(
+    makeShortcutCard({
+      key: "sendToNeovimKeys",
+      source: "whitelist",
+      tone: "whitelist",
+      title: tr(ctx, "tools.list.whitelist.title", "Whitelist", "白名单"),
+      subtitle: tr(
+        ctx,
+        "tools.list.whitelist.subtitle",
+        "Shortcuts sent to Neovim",
+        "交给 Neovim 的快捷键",
+      ),
+    }),
+    makeShortcutCard({
+      key: "keepInMorzKeys",
+      source: "blacklist",
+      tone: "blacklist",
+      title: tr(ctx, "tools.list.blacklist.title", "Blacklist", "黑名单"),
+      subtitle: tr(
+        ctx,
+        "tools.list.blacklist.subtitle",
+        "Shortcuts kept in Morz",
+        "留给 Morz 的快捷键",
+      ),
+    }),
   );
-  note.style.marginTop = "12px";
-  note.style.opacity = "0.7";
-  box.append(note);
-  return box;
+  root.append(listsGrid);
+
+  refreshCommands();
+  updateGeneratorMode();
+  refreshShortcutCards();
+
+  if (activeState) {
+    activeState.toolsPanel = {
+      refreshCommands,
+      refreshShortcuts: refreshShortcutCards,
+      stopRecording: stopAllRecording,
+    };
+  }
+  return root;
 }
 
 // ---------------------------------------------------------------------------
@@ -6717,12 +7306,10 @@ async function connect(ctx, reason = "manual") {
       const tool = await state.launcher.get(TOOL_ID);
       if (activeState !== state || !state.settings.enabled) return false;
       state.tool = tool;
-      state.toolInfo = { version: tool.version, source: tool.source };
       client = await NeovimClient.start(ctx, tool, state.settings, (update) => {
         if (activeState !== state) return;
         state.mode = update.mode || "normal";
         state.nvimVersion = update.nvimVersion || state.nvimVersion;
-        state.stderr = update.stderr || state.stderr;
         state.stream = update.stream || state.stream;
         state.eventBridge = !!update.eventBridge;
         state.guicursorStyle = update.guicursorStyle || null;
@@ -6739,13 +7326,6 @@ async function connect(ctx, reason = "manual") {
       state.mode = "normal";
       syncRootClasses(ctx);
       await client.setActive(isSourceActive(ctx));
-      const value = await client.rpc.request("nvim_get_var", ["morz"]).catch(() => null);
-      if (activeState !== state || !state.settings.enabled) {
-        state.client = null;
-        await client.dispose();
-        return false;
-      }
-      state.morzFlag = value;
       refreshStatus();
       return true;
     } catch (error) {
@@ -6781,11 +7361,8 @@ async function disconnect(ctx, reason = "manual") {
   state.mode = "normal";
   state.autoConnectBlocked = true;
   state.nvimVersion = null;
-  state.morzFlag = null;
-  state.stderr = "";
   state.stream = null;
   state.eventBridge = false;
-  state.lastSave = null;
   state.guicursorStyle = null;
   state.cursorStyleEnabled = false;
   if (client) {
@@ -7096,24 +7673,17 @@ async function activate(ctx) {
     launcher: createToolLauncher(ctx),
     client: null,
     tool: null,
-    toolInfo: null,
     status: "idle",
     mode: "normal",
     nvimVersion: null,
-    morzFlag: null,
     lastError: "",
-    stderr: "",
     stream: null,
     eventBridge: false,
-    lastSave: null,
     guicursorStyle: null,
     cursorStyleEnabled: false,
     starting: null,
     autoConnectBlocked: false,
     commandBusy: false,
-    recording: false,
-    stopRecording: null,
-    neovimShortcuts: [],
     shortcutConfig: null,
     shortcutConfigError: "",
     lastShortcutConfigError: "",
@@ -7122,6 +7692,7 @@ async function activate(ctx) {
     style: null,
     domObserver: null,
     scheduleSyncFn: null,
+    toolsPanel: null,
     disposers: [],
     onSessionError: (error) => {
       state.lastError = errorText(error);
@@ -7147,24 +7718,46 @@ async function activate(ctx) {
     id: "status",
     text: () => statusLabel(ctx),
     title: tr(ctx, "status.title", "Morz Neovim status", "Morz Neovim 状态"),
-    onClick: () => ctx.ui.openPanel(PANEL_ID),
   });
 
   const disposers = state.disposers;
-  disposers.push(
-    ctx.ui.panel({
-      id: PANEL_ID,
-      name: tr(ctx, "panel.name", "Neovim diagnostics", "Neovim 诊断"),
-      icon: '<path d="M4 6h16M4 12h10M4 18h7"/>',
-      render: () => renderPanel(ctx),
-    }),
-  );
   for (const [id, en, zh, run] of [
     ["start", "Neovim: start", "Neovim：启动", () => commandStart(ctx)],
     ["stop", "Neovim: stop", "Neovim：停止", () => commandStop(ctx)],
     ["reload", "Neovim: reload", "Neovim：重启", () => commandReload(ctx)],
+    [
+      "tools",
+      "Neovim: tools",
+      "Neovim：工具",
+      () => {
+        if (typeof ctx.ui.openPanel === "function") {
+          ctx.ui.openPanel(TOOLS_PANEL_ID);
+        } else {
+          ctx.ui.notice(
+            tr(
+              ctx,
+              "notice.panelUnavailable",
+              "This host does not support Neovim tools panel.",
+              "当前宿主不支持 Neovim 工具面板。",
+            ),
+            { kind: "error", timeout: 6000 },
+          );
+        }
+        return true;
+      },
+    ],
   ]) {
     disposers.push(ctx.ui.command({ id, name: tr(ctx, `command.${id}`, en, zh), run }));
+  }
+  if (typeof ctx.ui.panel === "function") {
+    disposers.push(
+      ctx.ui.panel({
+        id: TOOLS_PANEL_ID,
+        name: tr(ctx, "panel.tools.name", "Neovim tools", "Neovim 工具"),
+        icon: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+        render: () => renderNeovimToolsPanel(ctx),
+      }),
+    );
   }
 
   ctx.settings.defineSchema([
@@ -7172,6 +7765,7 @@ async function activate(ctx) {
       key: "enabled",
       label: tr(ctx, "settings.enabled", "Enable Neovim integration", "启用 Neovim 集成"),
       type: "boolean",
+      value: DEFAULTS.enabled,
       help: tr(ctx, "settings.enabled.help", "Turn the plugin off without uninstalling it.", "关闭插件，但不用卸载。"),
     },
     {
@@ -7341,6 +7935,7 @@ async function activate(ctx) {
           }
         }
         syncRootClasses(ctx);
+        activeState?.toolsPanel?.refreshShortcuts?.();
         refreshStatus();
       } catch (error) {
         notifyError(ctx, "notice.settingsFailed", "Failed to apply settings", "应用设置失败", error);
@@ -7348,15 +7943,18 @@ async function activate(ctx) {
     }),
   );
   disposers.push(ctx.active.onPathChange(() => scheduleSync(ctx)));
-  if (typeof ctx.active.onSave === "function") {
-    disposers.push(
-      ctx.active.onSave((event) => {
-        const current = activeState;
-        if (!current) return;
-        current.lastSave = { ...event, at: Date.now() };
-        refreshStatus();
-      }),
-    );
+  if (typeof ctx.commands?.onChange === "function") {
+    try {
+      disposers.push(
+        ctx.commands.onChange(() => {
+          activeState?.client?.refreshHostUndoRedoShortcuts?.();
+          activeState?.client?.syncMorzCommandIds?.().catch(() => {});
+          activeState?.toolsPanel?.refreshCommands?.();
+        }),
+      );
+    } catch {
+      // Command registry events are optional on older hosts.
+    }
   }
   if (typeof ctx.ui.onViewModeChange === "function") {
     disposers.push(ctx.ui.onViewModeChange(() => scheduleSync(ctx)));
@@ -7561,7 +8159,7 @@ function deactivate() {
   activeState = null;
 
   try {
-    state.stopRecording?.();
+    state.toolsPanel?.stopRecording?.();
   } catch {
     // ignore
   }
@@ -7682,8 +8280,12 @@ module.exports = {
     isConflictingShortcut,
     normalizeShortcutText,
     normalizeSettingsValues,
-    parseShortcutConfig,
     formatShortcut,
+    generateMorzLuaConfig,
+    capitalizeFirstLetter,
+    shortcutEditorLines,
+    validateShortcutLine,
+    renderNeovimToolsPanel,
   },
 };
 
