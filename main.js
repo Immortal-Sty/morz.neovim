@@ -2323,13 +2323,58 @@ end
 return true
 `;
 
+const NEOVIM_INSERT_UNDOJOIN_LUA = `
+local function morz_join_insert_undo()
+  local mode = vim.api.nvim_get_mode().mode or ""
+  if mode:sub(1, 1) ~= "i" then return false end
+  local ok, tree = pcall(vim.fn.undotree)
+  if not ok or type(tree) ~= "table" or tree.synced ~= 0 then return false end
+  pcall(vim.cmd, "undojoin")
+  return true
+end
+`;
+
 const NEOVIM_SET_TEXT_LUA = `
-local buf, patches, join = ...
-if join then pcall(vim.cmd, 'undojoin') end
+${NEOVIM_INSERT_UNDOJOIN_LUA}
+local buf, patches, cursor = ...
+morz_join_insert_undo()
 for _, p in ipairs(patches) do
   vim.api.nvim_buf_set_text(buf, p[1], p[2], p[3], p[4], p[5])
 end
+if cursor then pcall(vim.api.nvim_win_set_cursor, 0, cursor) end
 return true
+`;
+
+const NEOVIM_SET_LINES_LUA = `
+${NEOVIM_INSERT_UNDOJOIN_LUA}
+local buf, first, last, strict, lines, cursor = ...
+morz_join_insert_undo()
+vim.api.nvim_buf_set_lines(buf, first, last, strict, lines)
+if cursor then pcall(vim.api.nvim_win_set_cursor, 0, cursor) end
+return true
+`;
+
+const NEOVIM_CLEAR_UNDO_LUA = `
+local buf = ...
+local ok, previous = pcall(vim.api.nvim_buf_get_option, buf, "undolevels")
+if not ok then return false end
+local ok1 = pcall(vim.api.nvim_buf_set_option, buf, "undolevels", -1)
+local ok2 = pcall(vim.api.nvim_buf_set_lines, buf, 0, 0, false, {})
+local ok3 = pcall(vim.api.nvim_buf_set_option, buf, "undolevels", previous)
+return ok1 and ok2 and ok3
+`;
+
+const NEOVIM_CREATE_BUFFER_LUA = `
+local lines = ...
+local buf = vim.api.nvim_create_buf(true, false)
+vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+local ok, previous = pcall(vim.api.nvim_buf_get_option, buf, "undolevels")
+if ok then
+  pcall(vim.api.nvim_buf_set_option, buf, "undolevels", -1)
+  pcall(vim.api.nvim_buf_set_lines, buf, 0, 0, false, {})
+  pcall(vim.api.nvim_buf_set_option, buf, "undolevels", previous)
+end
+return buf
 `;
 
 // gj/gk must follow the editor's visual wrapping, which Neovim's 120-column UI
@@ -2432,8 +2477,6 @@ class NeovimClient {
     this.pendingTextSync = false;
     this.composing = false;
     this.ime = null;
-    this.insertSession = false;
-    this.insertCanJoin = false;
     this.insertEnterKey = "";
     this.dotOrigin = null;
     this.cmdlineArmed = false;
@@ -2637,10 +2680,7 @@ class NeovimClient {
 
   async clearUndo(buf) {
     try {
-      const previous = await this.rpc.request("nvim_buf_get_option", [buf, "undolevels"], 3000);
-      await this.rpc.request("nvim_buf_set_option", [buf, "undolevels", -1], 3000);
-      await this.rpc.request("nvim_buf_set_lines", [buf, 0, 0, false, []], 3000);
-      await this.rpc.request("nvim_buf_set_option", [buf, "undolevels", previous], 3000);
+      await this.rpc.request("nvim_exec_lua", [NEOVIM_CLEAR_UNDO_LUA, [buf]], 3000);
     } catch {
       // Undo history is best-effort; never fail the session for it.
     }
@@ -5488,13 +5528,10 @@ return true
     }
     if (nextMode === "insert") {
       this.clearVisualCaret();
-      this.insertSession = true;
-      this.insertCanJoin = this.insertEnterKey === "o" || this.insertEnterKey === "O";
       if (!this.dotOrigin) this.beginInsertTracking();
       return;
     }
     if (previous === "insert") {
-      this.insertSession = false;
       this.insertEnterKey = "";
       this.dotOrigin = null;
     }
@@ -7377,12 +7414,18 @@ module.exports = {
     firstGrapheme,
     relativeLineLabel,
     caretShouldBlink,
+    parseHostShortcut,
+    hostShortcutIdFromEvent,
+    hostUndoRedoShortcutsFromCommands,
+    defaultHostUndoRedoShortcuts,
     setWindowFocused: (value) => {
       windowFocused = !!value;
     },
     dotRepeatSyncLua: NEOVIM_DOTREPEAT_SYNC_LUA,
     dotRepeatRestoreLua: NEOVIM_DOTREPEAT_RESTORE_LUA,
     setTextLua: NEOVIM_SET_TEXT_LUA,
+    setLinesLua: NEOVIM_SET_LINES_LUA,
+    clearUndoLua: NEOVIM_CLEAR_UNDO_LUA,
     diffLines,
     lineEventChange,
     buildEventBridgeLua,
