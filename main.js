@@ -2107,6 +2107,58 @@ function createToolLauncher(ctx) {
 function buildEventBridgeLua(channel) {
   return `
 local channel = ${Number(channel)}
+_G.morz_command_ids = _G.morz_command_ids or {}
+_G.morz_command = function(id)
+  if type(id) ~= "string" or id == "" then return false end
+  vim.rpcnotify(channel, "morz_command", id)
+  return true
+end
+local function morz_complete(arg_lead, cmd_line, cursor_pos)
+  local line = tostring(cmd_line or "")
+  local before = line:sub(1, cursor_pos or #line)
+  local args = before:match("^%s*:?%s*Morz%s+(.*)$")
+  if not args then
+    return {}
+  end
+  local lead = tostring(arg_lead or "")
+  local subcmd, rest = args:match("^(%S+)%s+(.*)$")
+  if not subcmd then
+    local expected = "command"
+    if expected:sub(1, #lead) == lead then
+      return { expected }
+    end
+    return {}
+  end
+  if subcmd ~= "command" or rest:match("%s") then
+    return {}
+  end
+  local out = {}
+  for _, id in ipairs(_G.morz_command_ids or {}) do
+    if id:sub(1, #lead) == lead then
+      out[#out + 1] = id
+    end
+  end
+  return out
+end
+pcall(vim.api.nvim_create_user_command, "Morz", function(opts)
+  local words = {}
+  for word in tostring(opts.args or ""):gmatch("%S+") do
+    words[#words + 1] = word
+  end
+  if words[1] ~= "command" then
+    vim.rpcnotify(channel, "morz_command_usage")
+    return
+  end
+  if #words == 1 then
+    vim.rpcnotify(channel, "morz_command_palette")
+    return
+  end
+  vim.rpcnotify(channel, "morz_command", table.concat(words, " ", 2))
+end, {
+  nargs = "*",
+  desc = "Run a Morz application command or open the Morz command palette",
+  complete = morz_complete,
+})
 local group = vim.api.nvim_create_augroup("MorzNeovim", { clear = true })
 local function emit(name)
   local ok, mode = pcall(vim.api.nvim_get_mode)
@@ -2385,6 +2437,7 @@ class NeovimClient {
       try {
         await this.rpc.request("nvim_exec_lua", [buildEventBridgeLua(this.channelId), []], 5000);
         this.eventBridgeInstalled = true;
+        await this.syncMorzCommandIds();
       } catch {
         // Older/compatible hosts: fall back to post-input polling.
         this.eventBridgeInstalled = false;
@@ -2397,6 +2450,34 @@ class NeovimClient {
     }
     this.ready = true;
     this.emitState();
+  }
+
+  morzCommandIds() {
+    try {
+      const api = this.ctx.commands;
+      if (!api || typeof api.list !== "function") return [];
+      const list = api.list();
+      if (!Array.isArray(list)) return [];
+      return list
+        .map((command) => (command && typeof command.id === "string" ? command.id : ""))
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  async syncMorzCommandIds() {
+    if (!this.rpc || this.disposed) return;
+    const ids = this.morzCommandIds();
+    try {
+      await this.rpc.request(
+        "nvim_exec_lua",
+        ["local ids = ...\n_G.morz_command_ids = ids\nreturn true", [ids]],
+        5000,
+      );
+    } catch {
+      // Completion is best-effort.
+    }
   }
 
   emitState() {
@@ -3945,6 +4026,11 @@ return true
       const next = String(item.label || "");
       this.syncCmdlineText(next);
       this.openCmdlinePalette(next, true, next);
+      if (this.palette && typeof this.palette.setValue === "function") {
+        // The host closes the old picker before onPick and selects all text when
+        // a picker opens; collapse the new picker's caret to the end.
+        this.palette.setValue(next);
+      }
       return;
     }
     const line = String(value.raw ?? query ?? "");
@@ -4094,6 +4180,69 @@ return true
         break;
       default:
         break;
+    }
+  }
+
+  async handleMorzCommand(params) {
+    const raw = Array.isArray(params) ? params[0] : params;
+    const id = typeof raw === "string" ? raw.trim() : "";
+    if (!id) return;
+    await this.runMorzAppCommand(id);
+  }
+
+  async handleMorzCommandPalette() {
+    await this.runMorzAppCommand("view.commandPalette", {
+      en: "Morz command palette is not available in this host.",
+      zh: "当前宿主无法打开 Morz 命令搜索面板。",
+    });
+  }
+
+  handleMorzCommandUsage() {
+    this.notifyText(
+      tr(
+        this.ctx,
+        "notice.commandUsage",
+        "Usage: :Morz command [id]",
+        "用法：:Morz command [id]",
+      ),
+      "error",
+    );
+  }
+
+  async runMorzAppCommand(id, unavailable = null) {
+    const api = this.ctx.commands;
+    if (!api || typeof api.run !== "function") {
+      this.notifyText(
+        tr(
+          this.ctx,
+          "notice.commandUnavailable",
+          "Morz command registry is unavailable in this host.",
+          "当前宿主不支持 Morz 命令注册表。",
+        ),
+        "error",
+      );
+      return;
+    }
+    try {
+      const accepted = await api.run(id);
+      if (accepted === false) {
+        const message = unavailable || {
+          en: `Morz command is not available: ${id}`,
+          zh: `Morz 命令不可用：${id}`,
+        };
+        this.notifyText(tr(this.ctx, "notice.commandNotAvailable", message.en, message.zh), "error");
+      }
+    } catch (error) {
+      this.record("command", `${id}: ${errorText(error)}`);
+      this.notifyText(
+        tr(
+          this.ctx,
+          "notice.commandFailed",
+          `Failed to run Morz command: ${id}`,
+          `运行 Morz 命令失败：${id}`,
+        ) + `: ${errorText(error)}`,
+        "error",
+      );
     }
   }
 
@@ -5374,6 +5523,22 @@ return true
     }
     if (method === "morz_motion") {
       this.handleMotion(params);
+      return;
+    }
+    if (method === "morz_command") {
+      this.handleMorzCommand(params).catch((error) => {
+        this.record("command", errorText(error));
+      });
+      return;
+    }
+    if (method === "morz_command_palette") {
+      this.handleMorzCommandPalette().catch((error) => {
+        this.record("command", errorText(error));
+      });
+      return;
+    }
+    if (method === "morz_command_usage") {
+      this.handleMorzCommandUsage();
       return;
     }
     if (method === "nvim_buf_lines_event") {
