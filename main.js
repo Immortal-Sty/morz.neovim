@@ -348,11 +348,56 @@ function splitLines(text) {
   return String(text ?? "").split("\n");
 }
 
+// UTF-8 byte length without allocating an encoded buffer. Used by every cursor
+// and incremental patch conversion.
+function utf8ByteLength(text) {
+  let bytes = 0;
+  const value = String(text || "");
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+const lineOffsetsCache = new WeakMap();
+
+// Cached start offsets for a line array. Lines arrays are treated as immutable
+// (edits create a new array), so the cache cannot go stale.
+function lineOffsetsFor(lines) {
+  if (!Array.isArray(lines)) return [0];
+  let offsets = lineOffsetsCache.get(lines);
+  if (offsets && offsets.length === lines.length + 1) return offsets;
+  offsets = new Array(lines.length + 1);
+  let total = 0;
+  for (let i = 0; i < lines.length; i++) {
+    offsets[i] = total;
+    total += (lines[i] || "").length + 1;
+  }
+  offsets[lines.length] = total;
+  lineOffsetsCache.set(lines, offsets);
+  return offsets;
+}
+
 function lineStartOffset(lines, lineIndex) {
-  const line = Math.max(0, Math.min(lineIndex, lines.length));
-  let offset = 0;
-  for (let i = 0; i < line; i++) offset += lines[i].length + 1;
-  return offset;
+  const safe = Array.isArray(lines) ? lines : [];
+  const raw = Number(lineIndex);
+  const index = Number.isFinite(raw)
+    ? Math.max(0, Math.min(Math.trunc(raw), safe.length))
+    : 0;
+  return lineOffsetsFor(safe)[index];
 }
 
 function previousCodePointOffset(doc, offset) {
@@ -367,8 +412,9 @@ function previousCodePointOffset(doc, offset) {
 }
 
 function offsetToLineByte(text, offset) {
-  const lines = splitLines(text);
-  const target = Math.max(0, Math.min(offset, text.length));
+  const value = String(text ?? "");
+  const lines = splitLines(value);
+  const target = Math.max(0, Math.min(offset, value.length));
   let line = 0;
   let start = 0;
   while (line < lines.length - 1 && start + lines[line].length + 1 <= target) {
@@ -376,24 +422,47 @@ function offsetToLineByte(text, offset) {
     line++;
   }
   const ch = Math.max(0, Math.min(target - start, lines[line].length));
-  return [line, textEncoder.encode(lines[line].slice(0, ch)).length];
+  return [line, utf8ByteLength(lines[line].slice(0, ch))];
 }
 
 function lineByteToOffset(lines, lineIndex, byteColumn) {
-  const line = Math.max(0, Math.min(lineIndex, lines.length - 1));
-  let offset = 0;
-  for (let i = 0; i < line; i++) offset += lines[i].length + 1;
-  const text = lines[line] || "";
+  const safe = Array.isArray(lines) && lines.length ? lines : [""];
+  const index = Math.max(0, Math.min(Math.trunc(Number(lineIndex) || 0), safe.length - 1));
+  let offset = lineOffsetsFor(safe)[index];
+  const text = safe[index] || "";
   let bytes = 0;
   let ch = 0;
-  for (const char of text) {
-    if (bytes >= byteColumn) break;
-    const size = textEncoder.encode(char).length;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.codePointAt(i);
+    const width = code > 0xffff ? 2 : 1;
+    const size = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
     if (bytes + size > byteColumn) break;
     bytes += size;
-    ch += char.length;
+    ch += width;
+    if (width === 2) i++;
   }
   return offset + ch;
+}
+
+// CodeMirror Text -> [zero-based line, byte column] without materialising the
+// whole document. Falls back to splitLines for minimal fake docs in tests.
+function docLineByteAt(doc, offset) {
+  const length = doc && Number.isFinite(doc.length) ? doc.length : 0;
+  const head = Math.max(0, Math.min(Number(offset) || 0, length));
+  if (doc && typeof doc.lineAt === "function") {
+    const line = doc.lineAt(head);
+    const start = Number.isFinite(line.from) ? line.from : 0;
+    const text =
+      typeof line.text === "string"
+        ? line.text
+        : typeof doc.sliceString === "function"
+          ? doc.sliceString(start, Math.max(start, head))
+          : "";
+    const ch = Math.max(0, Math.min(head - start, text.length));
+    return [Math.max(0, (line.number || 1) - 1), utf8ByteLength(text.slice(0, ch))];
+  }
+  const text = doc && typeof doc.toString === "function" ? doc.toString() : "";
+  return offsetToLineByte(text, head);
 }
 
 function visualSelectionOffsets(lines, mode, headLine, headByte, visual) {
@@ -523,37 +592,60 @@ function arraysEqual(a, b) {
 }
 
 function linesLength(lines) {
-  if (!lines || lines.length === 0) return 0;
-  let total = lines.length - 1;
-  for (const line of lines) total += line.length;
-  return total;
+  if (!Array.isArray(lines) || lines.length === 0) return 0;
+  return lineOffsetsFor(lines)[lines.length] - 1;
+}
+
+function lineIndexAtOffset(lines, offset) {
+  if (!Array.isArray(lines) || lines.length === 0) return [0, 0];
+  const offsets = lineOffsetsFor(lines);
+  const total = offsets[lines.length] - 1;
+  const target = Math.max(0, Math.min(Number(offset) || 0, total));
+  let lo = 0;
+  let hi = lines.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (offsets[mid] <= target) lo = mid;
+    else hi = mid - 1;
+  }
+  const text = lines[lo] || "";
+  return [lo, Math.max(0, Math.min(target - offsets[lo], text.length))];
 }
 
 // UTF-16 offset -> [line, byteColumn] using an existing line array, so hot paths
 // (every incremental edit) do not re-split the whole document.
 function linesOffsetToLineByte(lines, offset) {
-  let remaining = Math.max(0, offset);
-  let line = 0;
-  while (line < lines.length - 1) {
-    const width = (lines[line] || "").length + 1;
-    if (remaining < width) break;
-    remaining -= width;
-    line++;
-  }
+  if (!Array.isArray(lines) || lines.length === 0) return [0, 0];
+  const [line, ch] = lineIndexAtOffset(lines, offset);
   const text = lines[line] || "";
-  const ch = Math.max(0, Math.min(remaining, text.length));
-  return [line, textEncoder.encode(text.slice(0, ch)).length];
+  return [line, utf8ByteLength(text.slice(0, ch))];
 }
 
 // Apply CodeMirror change descriptors (pre-change offsets, ascending) to a line
-// array. Reverse order keeps earlier offsets valid.
+// array. Works on the line array directly instead of joining/splitting the whole
+// document, and applies from the end so earlier offsets stay valid.
 function applyChangesToLines(lines, changes) {
-  let text = lines.join("\n");
+  const result = Array.isArray(lines) ? lines.slice() : [""];
   for (let i = changes.length - 1; i >= 0; i--) {
     const change = changes[i];
-    text = text.slice(0, change.from) + (change.insert || "") + text.slice(change.to);
+    const [startLine, startCh] = lineIndexAtOffset(result, change.from);
+    const [endLine, endCh] = lineIndexAtOffset(result, change.to);
+    const before = (result[startLine] || "").slice(0, startCh);
+    const after = (result[endLine] || "").slice(endCh);
+    const inserted = splitLines(change.insert || "");
+    let replacement;
+    if (inserted.length === 1) {
+      replacement = [before + inserted[0] + after];
+    } else {
+      replacement = [
+        before + inserted[0],
+        ...inserted.slice(1, -1),
+        inserted[inserted.length - 1] + after,
+      ];
+    }
+    result.splice(startLine, endLine - startLine + 1, ...replacement);
   }
-  return splitLines(text);
+  return result;
 }
 
 // Map CodeMirror changes to nvim_buf_set_text arguments, top-down order.
@@ -1587,25 +1679,41 @@ function caretShouldBlink(view) {
 // ---------------------------------------------------------------------------
 
 class ByteWriter {
-  constructor() {
-    this.bytes = [];
+  constructor(initial = 256) {
+    this.buffer = new Uint8Array(initial);
+    this.length = 0;
+  }
+  ensure(extra) {
+    const needed = this.length + extra;
+    if (needed <= this.buffer.length) return;
+    let size = this.buffer.length || 256;
+    while (size < needed) size *= 2;
+    const next = new Uint8Array(size);
+    next.set(this.buffer);
+    this.buffer = next;
   }
   u8(value) {
-    this.bytes.push(value & 0xff);
+    this.ensure(1);
+    this.buffer[this.length++] = value & 0xff;
   }
   u16(value) {
-    this.u8(value >>> 8);
-    this.u8(value);
+    this.ensure(2);
+    this.buffer[this.length++] = (value >>> 8) & 0xff;
+    this.buffer[this.length++] = value & 0xff;
   }
   u32(value) {
-    this.u8(value >>> 24);
-    this.u8(value >>> 16);
-    this.u8(value >>> 8);
-    this.u8(value);
+    this.ensure(4);
+    this.buffer[this.length++] = (value >>> 24) & 0xff;
+    this.buffer[this.length++] = (value >>> 16) & 0xff;
+    this.buffer[this.length++] = (value >>> 8) & 0xff;
+    this.buffer[this.length++] = value & 0xff;
   }
   u64(value) {
     let big = typeof value === "bigint" ? value : BigInt(value);
-    for (let shift = 56n; shift >= 0n; shift -= 8n) this.u8(Number((big >> shift) & 0xffn));
+    this.ensure(8);
+    for (let shift = 56n; shift >= 0n; shift -= 8n) {
+      this.buffer[this.length++] = Number((big >> shift) & 0xffn);
+    }
   }
   i64(value) {
     let big = typeof value === "bigint" ? value : BigInt(value);
@@ -1613,12 +1721,19 @@ class ByteWriter {
     this.u64(big);
   }
   raw(values) {
-    for (const value of values) this.bytes.push(value & 0xff);
+    if (!values || values.length === 0) return;
+    this.ensure(values.length);
+    this.buffer.set(values, this.length);
+    this.length += values.length;
   }
   result() {
-    return Uint8Array.from(this.bytes);
+    return this.buffer.subarray(0, this.length);
   }
 }
+
+const float64Buffer = new ArrayBuffer(8);
+const float64View = new DataView(float64Buffer);
+const float64Bytes = new Uint8Array(float64Buffer);
 
 function writeString(writer, value) {
   const bytes = textEncoder.encode(String(value));
@@ -1721,9 +1836,8 @@ function encodeValue(writer, value) {
       return;
     }
     writer.u8(0xcb);
-    const buffer = new ArrayBuffer(8);
-    new DataView(buffer).setFloat64(0, value, false);
-    writer.raw(new Uint8Array(buffer));
+    float64View.setFloat64(0, value, false);
+    writer.raw(float64Bytes);
     return;
   }
   if (typeof value === "string") {
@@ -2831,10 +2945,17 @@ class NeovimClient {
     this.flashTick += 1;
     if (this.flashNs == null) {
       // Discover lazily: flash creates its namespace when the plugin loads.
-      if (this.flashTick % 10 !== 0) return;
+      // Try quickly once, then slow down to avoid an RPC every 1.5 s on hosts
+      // without flash.nvim.
+      if (this.flashTick !== 10 && this.flashTick % 20 !== 0) return;
       await this.discoverFlashNamespace();
       if (this.flashNs == null) return;
     }
+    const hasLabels = !!(
+      this.flashItems &&
+      (this.flashItems.labels.length || this.flashItems.ranges.length)
+    );
+    if (!hasLabels && Date.now() > (this.flashActiveUntil || 0)) return;
     const { view, entry } = this.activeViewEntry();
     if (!view || !entry) return;
     if (this.flashView && this.flashView !== view) this.clearFlash();
@@ -2933,6 +3054,33 @@ class NeovimClient {
     const guicursor = settings.followGuicursor ? this.guicursorStyle : null;
     if (CURSOR_STYLES.includes(guicursor)) return guicursor;
     return CURSOR_STYLES.includes(configured) ? configured : "block";
+  }
+
+  caretTextStyleFor(view, parent) {
+    const root = document.documentElement;
+    const key = [
+      root.className,
+      root.getAttribute("style") || "",
+      parent.className || "",
+      view?.dom?.className || "",
+    ].join("\u0000");
+    const cached = this.caretTextStyleCache.get(parent);
+    if (cached && cached.key === key) return cached.style;
+    const computed = getComputedStyle(parent);
+    const background = computed.backgroundColor;
+    const style = {
+      fontFamily: computed.fontFamily,
+      fontSize: computed.fontSize,
+      fontWeight: computed.fontWeight,
+      fontStyle: computed.fontStyle,
+      letterSpacing: computed.letterSpacing,
+      color:
+        background && background !== "rgba(0, 0, 0, 0)"
+          ? background
+          : "var(--bg-color, #fff)",
+    };
+    this.caretTextStyleCache.set(parent, { key, style });
+    return style;
   }
 
   renderVisualCaret() {
@@ -3086,20 +3234,16 @@ class NeovimClient {
           const at = view.domAtPos(offset);
           const parent = at.node.nodeType === 3 ? at.node.parentElement : at.node;
           if (parent && parent.nodeType === 1) {
-            const computed = getComputedStyle(parent);
-            const background = computed.backgroundColor;
-            el.style.fontFamily = computed.fontFamily;
-            el.style.fontSize = computed.fontSize;
-            el.style.fontWeight = computed.fontWeight;
-            el.style.fontStyle = computed.fontStyle;
-            el.style.letterSpacing = computed.letterSpacing;
+            const textStyle = this.caretTextStyleFor(view, parent);
+            el.style.fontFamily = textStyle.fontFamily;
+            el.style.fontSize = textStyle.fontSize;
+            el.style.fontWeight = textStyle.fontWeight;
+            el.style.fontStyle = textStyle.fontStyle;
+            el.style.letterSpacing = textStyle.letterSpacing;
             el.style.lineHeight = `${cellHeight}px`;
             el.style.textAlign = "left";
             el.style.whiteSpace = "pre";
-            el.style.color =
-              background && background !== "rgba(0, 0, 0, 0)"
-                ? background
-                : "var(--bg-color, #fff)";
+            el.style.color = textStyle.color;
             el.textContent = glyph;
           }
         } catch {
@@ -3416,20 +3560,30 @@ class NeovimClient {
     const lines = splitLines(text);
     let entry = this.buffers.get(path);
     if (!entry) {
-      const buf = await this.rpc.request("nvim_create_buf", [true, false]);
+      const created = await this.rpc.request(
+        "nvim_exec_lua",
+        [NEOVIM_CREATE_BUFFER_LUA, [lines]],
+        5000,
+      );
+      const id =
+        typeof created === "number" ? created : Number(created && created.id);
+      const buf =
+        created && typeof created === "object" && created.__nvimType
+          ? created
+          : { __nvimType: "Buffer", id: Number.isFinite(id) ? id : 0 };
       entry = { buf, id: buf.id, path, lines, textLength: text.length, syncedText: text, primed: false, expected: [], pendingEchoes: [], lastTick: 0, localTick: 0 };
       this.buffers.set(path, entry);
       this.byId.set(buf.id, entry);
-      await this.rpc.request("nvim_buf_set_lines", [buf, 0, -1, false, lines]);
-      await this.clearUndo(buf);
       await this.rpc.request("nvim_buf_attach", [buf, true, {}]);
-    } else if (!createOnly && entry.lines.join("\n") !== text) {
+    } else if (!createOnly) {
       const nvimText = entry.lines.join("\n");
+      if (nvimText === text) return entry;
       const base = typeof entry.syncedText === "string" ? entry.syncedText : nvimText;
       const nvimChanged = nvimText !== base;
       const morzChanged = text !== base;
       if (morzChanged && !nvimChanged) {
         entry.expected.push({ first: 0, last: entry.lines.length, data: lines, lines });
+        if (entry.expected.length > 20) entry.expected.shift();
         await this.rpc.request("nvim_buf_set_lines", [entry.buf, 0, -1, false, lines]);
         entry.lines = lines;
         entry.textLength = text.length;
@@ -3471,7 +3625,7 @@ class NeovimClient {
   async setCursorToNvim(view, entry, offset = null) {
     if (!entry) return;
     const head = offset == null ? this.cursorOffsetForNvim(view) : offset;
-    const [line, byteColumn] = offsetToLineByte(view.state.doc.toString(), head);
+    const [line, byteColumn] = docLineByteAt(view.state.doc, head);
     try {
       await this.rpc.request("nvim_win_set_cursor", [0, [line + 1, byteColumn]]);
     } catch (error) {
@@ -3591,6 +3745,7 @@ class NeovimClient {
 
   sendKey(key) {
     if (!key || this.suspended) return;
+    this.noteFlashActivity();
     if (!this.syncReady) {
       this.pendingKeys.push(key);
       return;
@@ -5073,36 +5228,44 @@ return true
     const path =
       typeof change.path === "string" ? change.path : this.ctx.active.path() || "";
     this.enqueueWrite(
-      () => this.syncIncrementalChange(changes, path, text.length),
+      () => this.syncIncrementalChange(changes, path, text),
       "sync text",
     );
   }
 
-  async syncIncrementalChange(changes, path, newLength) {
+  async syncIncrementalChange(changes, path, newText) {
     if (!this.active || this.disposed || !isSourceActive(this.ctx)) return false;
     const entry = this.buffers.get(path);
     if (!entry) return false;
     const view = this.ctx.editor.view();
     const isCurrent = !!view && path === (this.ctx.active.path() || "");
     const oldLines = entry.lines;
+    const expectedText = typeof newText === "string" ? newText : null;
+    const newLength = expectedText !== null ? expectedText.length : null;
     const delta = changes.reduce(
       (sum, change) => sum + String(change.insert || "").length - (change.to - change.from),
       0,
     );
-    if (linesLength(oldLines) !== newLength - delta) {
+    if (newLength !== null && linesLength(oldLines) !== newLength - delta) {
       // The cached Neovim lines drifted from the editor; fall back to a diff sync.
+      if (isCurrent) await this.syncTextToNvim();
+      return false;
+    }
+    const nextLines = applyChangesToLines(oldLines, changes);
+    const nextText = nextLines.join("\n");
+    if (expectedText !== null && nextText !== expectedText) {
+      // Same length can still hide content drift; verify against the real doc.
       if (isCurrent) await this.syncTextToNvim();
       return false;
     }
     const patches = changesToNvimPatches(oldLines, changes);
     if (patches.length === 0) return false;
-    const nextLines = applyChangesToLines(oldLines, changes);
     this.suppressEvents = true;
     this.pendingTextSync = true;
     this.suppressUntil = Date.now() + 300;
     entry.expected.length = 0;
     if (!Array.isArray(entry.pendingEchoes)) entry.pendingEchoes = [];
-    entry.pendingEchoes.push(nextLines.join("\n"));
+    entry.pendingEchoes.push(nextText);
     if (entry.pendingEchoes.length > 20) entry.pendingEchoes.shift();
     try {
       const payload = patches
@@ -5119,17 +5282,22 @@ return true
         .request("nvim_buf_get_changedtick", [entry.buf], 3000)
         .catch(() => null);
       if (typeof beforeTick === "number") entry.localTick = beforeTick + patches.length;
-      const join = this.insertSession && this.insertCanJoin;
+      let cursorArg = null;
+      if (isCurrent && view) {
+        const [row, column] = docLineByteAt(
+          view.state.doc,
+          this.cursorOffsetForNvim(view),
+        );
+        cursorArg = [row + 1, column];
+      }
       await this.rpc.request(
         "nvim_exec_lua",
-        [NEOVIM_SET_TEXT_LUA, [entry.buf, payload, join]],
+        [NEOVIM_SET_TEXT_LUA, [entry.buf, payload, cursorArg]],
         5000,
       );
       entry.lines = nextLines;
       entry.textLength = linesLength(nextLines);
-      entry.syncedText = nextLines.join("\n");
-      this.insertCanJoin = true;
-      if (isCurrent && view) await this.setCursorToNvim(view, entry);
+      entry.syncedText = nextText;
     } catch (error) {
       entry.pendingEchoes.length = 0;
       if (toolErrorCode(error) === "rpc_error") {
@@ -5160,7 +5328,6 @@ return true
       return;
     }
     if (state) state.cursor = view.state.selection.main.head;
-    this.renderVisualCaret();
     if (!this.syncCursorDebounced) {
       this.syncCursorDebounced = this.ctx.timers.debounce(() => {
         this.enqueueWrite(() => this.syncCursorToNvim(), "sync cursor");
@@ -5317,22 +5484,27 @@ return true
       data: diff.lines,
       lines: nextLines,
     });
+    if (entry.expected.length > 20) entry.expected.shift();
     try {
       const beforeTick = await this.rpc
         .request("nvim_buf_get_changedtick", [entry.buf], 3000)
         .catch(() => null);
       if (typeof beforeTick === "number") entry.localTick = beforeTick + 1;
-      await this.rpc.request("nvim_buf_set_lines", [
-        entry.buf,
-        diff.start,
-        diff.start + diff.deleteCount,
-        false,
-        diff.lines,
-      ]);
+      const [row, column] = docLineByteAt(
+        view.state.doc,
+        this.cursorOffsetForNvim(view),
+      );
+      await this.rpc.request(
+        "nvim_exec_lua",
+        [
+          NEOVIM_SET_LINES_LUA,
+          [entry.buf, diff.start, diff.start + diff.deleteCount, false, diff.lines, [row + 1, column]],
+        ],
+        10000,
+      );
       entry.lines = nextLines;
       entry.textLength = text.length;
       entry.syncedText = text;
-      await this.setCursorToNvim(view, entry);
     } finally {
       this.suppressEvents = false;
       this.pendingTextSync = false;
@@ -6781,14 +6953,26 @@ function scheduleSync(ctx) {
   if (!state) return;
   if (!state.scheduleSyncFn) {
     state.scheduleSyncFn = ctx.timers.debounce(() => {
+      if (!activeState) return;
       syncMode(ctx);
-      if (activeState?.client) {
-        activeState.client.syncTarget().catch((error) => {
+      watchEditorDom(ctx);
+      const current = activeState;
+      if (!current) return;
+      const mode = detectMode(ctx);
+      const readingNow = isReading(ctx) || mode === "reading";
+      const signature = [
+        mode,
+        readingNow ? 1 : 0,
+        current.ctx?.active?.path?.() || "",
+        current.client?.active ? 1 : 0,
+      ].join("\u0000");
+      if (current.client && signature !== current.lastSyncTargetSignature) {
+        current.lastSyncTargetSignature = signature;
+        current.client.syncTarget().catch((error) => {
           if (activeState) activeState.lastError = errorText(error);
           refreshStatus();
         });
       }
-      watchEditorDom(ctx);
     }, 40);
   }
   state.scheduleSyncFn();
@@ -6796,19 +6980,27 @@ function scheduleSync(ctx) {
 
 function watchEditorDom(ctx) {
   const state = activeState;
-  state.domObserver?.disconnect?.();
-  state.domObserver = null;
-  if (typeof MutationObserver === "undefined") return;
   let view = null;
   try {
     view = ctx.editor.view();
   } catch {
+    view = null;
+  }
+  if (!view || !view.dom) {
+    state.domObserver?.disconnect?.();
+    state.domObserver = null;
+    state.domObserverTarget = null;
     return;
   }
-  if (!view || !view.dom) return;
+  if (state.domObserver && state.domObserverTarget === view.dom) return;
+  state.domObserver?.disconnect?.();
+  state.domObserver = null;
+  state.domObserverTarget = null;
+  if (typeof MutationObserver === "undefined") return;
   const observer = new MutationObserver(() => scheduleSync(ctx));
   observer.observe(view.dom, { attributes: true, attributeFilter: ["class"] });
   state.domObserver = observer;
+  state.domObserverTarget = view.dom;
 }
 
 function watchViewChanges(ctx) {
@@ -7241,6 +7433,47 @@ async function activate(ctx) {
   const cm = ctx.editor.cm || {};
   const { ViewPlugin, EditorView } = cm;
   if (ViewPlugin && EditorView && typeof ctx.editor.registerExtension === "function") {
+    const paintStates = new WeakMap();
+    const scheduleViewPaint = (view, isScroll) => {
+      let paint = paintStates.get(view);
+      if (!paint) {
+        paint = { frame: null, raf: false, scroll: false };
+        paintStates.set(view, paint);
+      }
+      if (isScroll) paint.scroll = true;
+      if (paint.frame !== null) return;
+      const run = () => {
+        paint.frame = null;
+        const checkCursor = paint.scroll;
+        paint.scroll = false;
+        const current = activeState;
+        if (!current) return;
+        applyRelativeLineNumbers(view);
+        if (!current.client) return;
+        current.client.repositionFlash();
+        if (checkCursor) current.client.scheduleCursorVisibleCheck(view);
+      };
+      if (typeof requestAnimationFrame === "function") {
+        paint.raf = true;
+        paint.frame = requestAnimationFrame(run);
+      } else {
+        paint.raf = false;
+        paint.frame = ctx.timers.setTimeout(run, 16);
+      }
+    };
+    const cancelViewPaint = (view) => {
+      const paint = paintStates.get(view);
+      if (!paint) return;
+      if (paint.frame !== null) {
+        if (paint.raf && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(paint.frame);
+        } else {
+          ctx.timers.clear?.(paint.frame);
+        }
+        paint.frame = null;
+      }
+      paintStates.delete(view);
+    };
     disposers.push(
       ctx.editor.registerExtension([
         ViewPlugin.fromClass(
@@ -7293,26 +7526,15 @@ async function activate(ctx) {
         ),
         EditorView.updateListener.of((update) => {
           const state = activeState;
-          if (
+          const visualUpdate =
             update.docChanged ||
             update.selectionSet ||
             update.geometryChanged ||
-            update.viewportChanged
-          ) {
-            applyRelativeLineNumbers(update.view);
-          }
+            update.viewportChanged;
+          if (visualUpdate) scheduleViewPaint(update.view, false);
           if (!state?.client) return;
           if (update.docChanged && !state.incrementalChanges) state.client.onDocChanged(update.view);
           if (update.selectionSet) state.client.onSelectionChanged(update.view);
-          if (
-            update.docChanged ||
-            update.selectionSet ||
-            update.geometryChanged ||
-            update.viewportChanged
-          ) {
-            state.client.repositionFlash();
-            state.client.renderVisualCaret();
-          }
         }),
       ]),
     );
@@ -7392,12 +7614,15 @@ module.exports = {
   activate,
   deactivate,
   __test: {
+    DEFAULTS,
     encodeMsgpack,
     decodeMsgpack,
     RpcClient,
     disposeRpcAndProcess,
     splitLines,
     lineStartOffset,
+    utf8ByteLength,
+    docLineByteAt,
     offsetToLineByte,
     lineByteToOffset,
     linesLength,
