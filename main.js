@@ -9,9 +9,9 @@
  * source-mode isolation. See docs/PLUGIN-TOOLS-CONTRACT.md.
  */
 
-const PLUGIN_ID = "morz-neovim";
+const PLUGIN_ID = "morz.neovim";
 const TOOL_ID = "neovim";
-const STYLE_ID = "morz-neovim-style";
+const STYLE_ID = "morz.neovim-style";
 const PANEL_ID = "diagnostics";
 
 const DEFAULTS = {
@@ -1141,7 +1141,7 @@ function notifyShortcutConfig(ctx, state, force = false) {
   if (!force && text === state.lastShortcutConfigError) return;
   state.lastShortcutConfigError = text;
   try {
-    console.warn(`[morz-neovim] shortcut config: ${text}`);
+    console.warn(`[morz.neovim] shortcut config: ${text}`);
   } catch {
     // Console output is best-effort.
   }
@@ -4198,7 +4198,7 @@ return true
         const text = chunkText(content);
         if (!text) continue;
         console.info(
-          `[morz-neovim] history: ${commandName ? `${commandName}: ${text}` : text}`,
+          `[morz.neovim] history: ${commandName ? `${commandName}: ${text}` : text}`,
         );
       }
       return;
@@ -4602,7 +4602,7 @@ return true
     // The WebView console is the only log sink. Keep the line bounded so a
     // runaway RPC payload cannot flood the console or the host bridge.
     const text = String(message ?? "").slice(0, 2000);
-    const line = `[morz-neovim ${new Date().toISOString()}] ${String(kind || "event")}: ${text}`;
+    const line = `[morz.neovim ${new Date().toISOString()}] ${String(kind || "event")}: ${text}`;
     try {
       const level =
         kind === "stderr" || kind === "rpc" || /failed|error|collision/i.test(text)
@@ -5466,7 +5466,7 @@ return true
           try {
             this.ctx.active.applyChanges([change], {
               source: "remote",
-              userEvent: "morz-neovim.remote",
+              userEvent: "morz.neovim.remote",
             });
             applied = true;
           } catch {
@@ -5478,7 +5478,7 @@ return true
           try {
             view.dispatch({
               changes: change,
-              userEvent: "morz-neovim.remote",
+              userEvent: "morz.neovim.remote",
             });
           } finally {
             this.applyingEditorChange = false;
