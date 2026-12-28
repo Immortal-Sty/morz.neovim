@@ -5794,14 +5794,19 @@ return true
     const ime = this.ime;
     this.ime = null;
     if (!ime) return;
+    if (!this.active || this.disposed) return;
+    if (!isSourceActive(this.ctx)) return;
+    if (view && view !== this.ctx.editor.view()) return;
     // Let CodeMirror apply the final composition text before measuring it.
     this.ctx.timers.setTimeout(() => this.finishIme(ime), 0);
   }
 
   finishIme(ime) {
-    if (this.disposed) return;
-    const view = this.ctx.editor.view() || ime.view;
+    if (this.disposed || !this.active) return;
+    if (!isSourceActive(this.ctx)) return;
+    const view = this.ctx.editor.view();
     if (!view || !view.state) return;
+    if (ime.view && view !== ime.view) return;
     const head = Math.min(view.state.selection.main.head, view.state.doc.length);
     const from = Math.min(ime.from, head);
     const to = Math.max(from, head);
@@ -7490,33 +7495,26 @@ async function activate(ctx) {
               };
               this.onCompositionStart = () => {
                 const state = activeState;
-                if (state?.client) {
-                  state.client.composing = true;
-                  state.client.beginIme(view);
-                }
+                if (!state?.client || !state.client.active || state.client.disposed) return;
+                if (!isSourceActive(ctx) || view !== ctx.editor.view()) return;
+                state.client.composing = true;
+                state.client.beginIme(view);
               };
               this.onCompositionEnd = () => {
                 const state = activeState;
-                if (state?.client) {
-                  state.client.composing = false;
-                  state.client.endIme(view);
-                }
+                if (!state?.client) return;
+                if (!state.client.composing && !state.client.ime) return;
+                state.client.composing = false;
+                state.client.endIme(view);
               };
               view.contentDOM.addEventListener("keydown", this.onKeydown, true);
               view.contentDOM.addEventListener("compositionstart", this.onCompositionStart, true);
               view.contentDOM.addEventListener("compositionend", this.onCompositionEnd, true);
-              this.onScroll = () => {
-                applyRelativeLineNumbers(view);
-                const state = activeState;
-                if (state?.client) {
-                  state.client.repositionFlash();
-                  state.client.renderVisualCaret();
-                  state.client.scheduleCursorVisibleCheck(view);
-                }
-              };
+              this.onScroll = () => scheduleViewPaint(view, true);
               view.scrollDOM.addEventListener("scroll", this.onScroll, { passive: true });
             }
             destroy() {
+              cancelViewPaint(this.view);
               this.view.contentDOM.removeEventListener("keydown", this.onKeydown, true);
               this.view.contentDOM.removeEventListener("compositionstart", this.onCompositionStart, true);
               this.view.contentDOM.removeEventListener("compositionend", this.onCompositionEnd, true);
