@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **branding**: rename the GitHub repository from `morz-neovim` to `morz.neovim`.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added
@@ -365,12 +369,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clear the initial buffer setup from Neovim's undo history so `u` only undoes edits.
 - Treat cursor/mode RPC timeouts as recoverable instead of terminating the session.
 
-[Unreleased]: https://github.com/Immortal-Sty/morz-neovim/compare/0.4.0...HEAD
-[0.4.0]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.2...0.4.0
-[0.3.2]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.1...v0.3.2
-[0.3.1]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.1.2...v0.2.0
-[0.1.2]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.1.1...v0.1.2
-[0.1.1]: https://github.com/Immortal-Sty/morz-neovim/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/Immortal-Sty/morz-neovim/releases/tag/v0.1.0
+[Unreleased]: https://github.com/Immortal-Sty/morz.neovim/compare/0.4.0...HEAD
+[0.4.0]: https://github.com/Immortal-Sty/morz.neovim/compare/v0.3.2...0.4.0
+[0.3.2]: https://github.com/Immortal-Sty/morz.neovim/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/Immortal-Sty/morz.neovim/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/Immortal-Sty/morz.neovim/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/Immortal-Sty/morz.neovim/compare/v0.1.2...v0.2.0
+[0.1.2]: https://github.com/Immortal-Sty/morz.neovim/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/Immortal-Sty/morz.neovim/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/Immortal-Sty/morz.neovim/releases/tag/v0.1.0
